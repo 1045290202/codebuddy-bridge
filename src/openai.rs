@@ -163,6 +163,8 @@ pub struct ToolResult {
     pub tool_call_id: String,
     /// Result text returned by the client tool.
     pub text: String,
+    /// Inline images returned by the client tool.
+    pub images: Vec<ImagePart>,
 }
 
 /// Canonical conversation turn (non-system messages only).
@@ -204,7 +206,8 @@ pub struct ChatRequest {
     pub last_user: ChatTurn,
     /// All non-system turns including the final user message.
     pub all_turns: Vec<ChatTurn>,
-    /// Images embedded in the final user message.
+    /// Images embedded in the final user message, or in the trailing user
+    /// messages of a mid-turn interjection.
     pub images: Vec<ImagePart>,
     /// Caller user identifier used for session affinity.
     pub client_key: String,
@@ -563,20 +566,27 @@ pub fn normalize_request(
     }
 
     // Trailing tool results either end the message list or sit right before a
-    // mid-turn user message queued while the tools were running.
-    let tool_end = if last_role == "tool" {
-        len
-    } else if len >= 2 && all_turns[len - 2].role == "tool" {
-        len - 1
+    // trailing run of user messages queued while the tools were running.
+    let (tool_end, user_start) = if last_role == "tool" {
+        (len, len)
     } else {
-        0
+        let mut user_start = len;
+        while user_start > 0 && all_turns[user_start - 1].role == "user" {
+            user_start -= 1;
+        }
+        if user_start > 0 && all_turns[user_start - 1].role == "tool" {
+            (user_start, user_start)
+        } else {
+            (0, user_start)
+        }
     };
     let mut tool_start = tool_end;
     while tool_start > 0 && all_turns[tool_start - 1].role == "tool" {
         tool_start -= 1;
     }
     let mut tool_results = Vec::new();
-    for turn in &all_turns[tool_start..tool_end] {
+    for index in tool_start..tool_end {
+        let turn = &all_turns[index];
         let Some(tool_call_id) = turn.tool_call_id.clone() else {
             return Err(BridgeError::InvalidRequest(
                 "tool message must include tool_call_id".to_string(),
@@ -585,18 +595,31 @@ pub fn normalize_request(
         tool_results.push(ToolResult {
             tool_call_id,
             text: turn.text.clone(),
+            images: parsed_turns[index].1.clone(),
         });
     }
-    let mid_turn_user =
-        (last_role == "user" && !tool_results.is_empty()).then(|| last_turn.text.clone());
+    let mid_turn_user = if last_role == "user" && !tool_results.is_empty() {
+        let text = all_turns[user_start..]
+            .iter()
+            .map(|turn| turn.text.as_str())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        (!text.is_empty()).then_some(text)
+    } else {
+        None
+    };
 
     let (messages_before, images) = if last_role == "user" {
-        let before_end = if mid_turn_user.is_some() {
-            tool_start
+        if !tool_results.is_empty() {
+            let mut images: Vec<ImagePart> = Vec::new();
+            for (_, turn_images) in &parsed_turns[user_start..] {
+                images.extend(turn_images.iter().cloned());
+            }
+            (all_turns[..tool_start].to_vec(), images)
         } else {
-            len - 1
-        };
-        (all_turns[..before_end].to_vec(), last_images)
+            (all_turns[..len - 1].to_vec(), last_images)
+        }
     } else {
         (all_turns[..tool_start].to_vec(), Vec::new())
     };
@@ -947,6 +970,7 @@ mod tests {
             vec![ToolResult {
                 tool_call_id: "call_1".to_string(),
                 text: "FILE_BODY".to_string(),
+                images: Vec::new(),
             }]
         );
         assert_eq!(out.last_user.text, "read a.txt");
@@ -992,11 +1016,73 @@ mod tests {
             vec![ToolResult {
                 tool_call_id: "call_1".to_string(),
                 text: "FILE_BODY".to_string(),
+                images: Vec::new(),
             }]
         );
         assert_eq!(out.mid_turn_user.as_deref(), Some("also check b.txt"));
         assert_eq!(out.messages_before.len(), 2);
         assert_eq!(out.all_turns.len(), 4);
+    }
+
+    #[test]
+    fn extracts_tool_result_images() {
+        let mut assistant = msg("assistant", "");
+        assistant.content = None;
+        assistant.tool_calls = Some(vec![ToolCall {
+            id: "call_1".to_string(),
+            kind: "function".to_string(),
+            function: FunctionCall {
+                name: "Read".to_string(),
+                arguments: "{\"file_path\":\"a.png\"}".to_string(),
+            },
+        }]);
+        let tool = ChatMessage {
+            role: "tool".to_string(),
+            content: Some(MessageContent::Parts(vec![
+                ContentPart {
+                    kind: "text".to_string(),
+                    text: Some("screenshot".to_string()),
+                    image_url: None,
+                    extra: Map::new(),
+                },
+                ContentPart {
+                    kind: "image_url".to_string(),
+                    text: None,
+                    image_url: Some(ImageUrl {
+                        url: "data:image/png;base64,QUJD".to_string(),
+                        detail: None,
+                    }),
+                    extra: Map::new(),
+                },
+            ])),
+            name: None,
+            tool_calls: None,
+            tool_call_id: Some("call_1".to_string()),
+            extra: Map::new(),
+        };
+        let req = ChatCompletionRequest {
+            model: None,
+            messages: vec![msg("user", "look at a.png"), assistant, tool],
+            stream: false,
+            stream_options: None,
+            user: None,
+            max_tokens: None,
+            max_completion_tokens: None,
+            tools: None,
+            extra: Map::new(),
+        };
+        let out = normalize_request(req, "hy4.1-flash").unwrap();
+        assert_eq!(
+            out.tool_results,
+            vec![ToolResult {
+                tool_call_id: "call_1".to_string(),
+                text: format!("screenshot\n{}", image_placeholder("image/png", "QUJD")),
+                images: vec![ImagePart {
+                    mime_type: "image/png".to_string(),
+                    data: "QUJD".to_string(),
+                }],
+            }]
+        );
     }
 
     #[test]

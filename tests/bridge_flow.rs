@@ -28,6 +28,7 @@ struct MockState {
     last_prompt_text: Mutex<String>,
     mcp_url: Mutex<Option<String>>,
     mcp_tools: Mutex<Vec<String>>,
+    last_mcp_result: Mutex<Option<Value>>,
     tool_prompt_used: AtomicBool,
     current_model: String,
     available_models: Vec<Value>,
@@ -41,6 +42,7 @@ impl Default for MockState {
             last_prompt_text: Mutex::new(String::new()),
             mcp_url: Mutex::new(None),
             mcp_tools: Mutex::new(Vec::new()),
+            last_mcp_result: Mutex::new(None),
             tool_prompt_used: AtomicBool::new(false),
             current_model: "hy4.1-flash".to_string(),
             available_models: vec![
@@ -197,11 +199,15 @@ async fn mock_acp(
                         .await
                     {
                         Ok(resp) => match resp.json::<Value>().await {
-                            Ok(value) => value
-                                .pointer("/result/content/0/text")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string(),
+                            Ok(value) => {
+                                *state.last_mcp_result.lock().unwrap() =
+                                    value.get("result").cloned();
+                                value
+                                    .pointer("/result/content/0/text")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string()
+                            }
                             Err(err) => format!("mcp result error: {err}"),
                         },
                         Err(err) => format!("mcp error: {err}"),
@@ -583,6 +589,24 @@ fn read_tools() -> Value {
     }])
 }
 
+fn streamed_tool_call_id(text: &str) -> String {
+    text.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| {
+            if data == "[DONE]" {
+                return None;
+            }
+            serde_json::from_str::<Value>(data).ok()
+        })
+        .find_map(|value| {
+            value
+                .pointer("/choices/0/delta/tool_calls/0/id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .expect("tool call id in stream")
+}
+
 #[tokio::test]
 async fn stream_tool_call_round_trip() {
     let (mock, mock_url) = spawn_mock().await;
@@ -733,22 +757,7 @@ async fn resumes_tool_turn_with_mid_turn_user_message() {
         .unwrap();
     assert_eq!(first.status(), 200);
     let first_text = first.text().await.unwrap();
-    let call_id = first_text
-        .lines()
-        .filter_map(|line| line.strip_prefix("data: "))
-        .filter_map(|data| {
-            if data == "[DONE]" {
-                return None;
-            }
-            serde_json::from_str::<Value>(data).ok()
-        })
-        .find_map(|value| {
-            value
-                .pointer("/choices/0/delta/tool_calls/0/id")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .expect("tool call id in stream");
+    let call_id = streamed_tool_call_id(&first_text);
 
     let second = http
         .post(format!("{bridge}/v1/chat/completions"))
@@ -782,6 +791,107 @@ async fn resumes_tool_turn_with_mid_turn_user_message() {
     assert!(second_text.contains("FILE_CONTENT"));
     assert!(second_text.contains("then list files"));
     assert!(second_text.contains("\"finish_reason\":\"stop\""));
+    assert_eq!(mock.session_news.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.prompts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn forwards_tool_result_and_interjection_images_to_mcp() {
+    let (mock, mock_url) = spawn_mock().await;
+    let bridge = spawn_bridge(&mock_url).await;
+    let http = reqwest::Client::new();
+    let tools = read_tools();
+
+    let first = http
+        .post(format!("{bridge}/v1/chat/completions"))
+        .json(&json!({
+            "model": "hy4.1-flash",
+            "stream": true,
+            "tools": &tools,
+            "messages": [{ "role": "user", "content": "look at a.png" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    let first_text = first.text().await.unwrap();
+    let call_id = streamed_tool_call_id(&first_text);
+
+    let second = http
+        .post(format!("{bridge}/v1/chat/completions"))
+        .json(&json!({
+            "model": "hy4.1-flash",
+            "stream": true,
+            "tools": &tools,
+            "messages": [
+                { "role": "user", "content": "look at a.png" },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": "Read",
+                            "arguments": "{\"file_path\":\"a.png\"}"
+                        }
+                    }]
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": [
+                        { "type": "text", "text": "screenshot" },
+                        {
+                            "type": "image_url",
+                            "image_url": { "url": "data:image/png;base64,QUJD" }
+                        }
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "then check b.png" },
+                        {
+                            "type": "image_url",
+                            "image_url": { "url": "data:image/png;base64,QkNE" }
+                        }
+                    ]
+                }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 200);
+    let second_text = second.text().await.unwrap();
+    assert!(second_text.contains("screenshot"));
+    assert!(second_text.contains("then check b.png"));
+    assert!(second_text.contains("\"finish_reason\":\"stop\""));
+
+    let mcp_result = mock
+        .last_mcp_result
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("mcp result");
+    let content = mcp_result["content"].as_array().expect("content array");
+    let text_block = content
+        .iter()
+        .find(|block| block["type"] == "text")
+        .expect("text block");
+    let text = text_block["text"].as_str().unwrap();
+    assert!(text.contains("screenshot"));
+    assert!(text.contains("then check b.png"));
+    let images: Vec<&Value> = content
+        .iter()
+        .filter(|block| block["type"] == "image")
+        .collect();
+    assert_eq!(images.len(), 2);
+    assert_eq!(images[0]["mimeType"], "image/png");
+    assert_eq!(images[0]["data"], "QUJD");
+    assert_eq!(images[1]["mimeType"], "image/png");
+    assert_eq!(images[1]["data"], "QkNE");
     assert_eq!(mock.session_news.load(Ordering::SeqCst), 1);
     assert_eq!(mock.prompts.load(Ordering::SeqCst), 1);
 }

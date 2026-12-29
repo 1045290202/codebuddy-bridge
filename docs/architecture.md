@@ -76,7 +76,8 @@ CodeBuddy 2.186.0 的 `codebuddy --serve` 里，系统提示只能在进程级�
 
 - `system` / `developer` 消息按顺序合并为 `system_text`；内容数组里的多个 text part 之间用换行连接（常见第二段以 `# Session-specific guidance` 开头，不补换行会粘连）
 - 其余消息保留为 `ChatTurn { role, text }`；内容数组里的 `text` 拼接，`image_url` 的 data URL 解析为 `ImagePart` 并在文本历史里写占位符 `[image:<mime>:<hash16>]`，保证下一轮前缀匹配稳定
-- 最后一条必须是 `user` 或连续的工具结果，否则 400；当连续 `tool` 结果后面紧跟一条 `user` 消息（客户端在工具执行期间插入的消息）时，仍按悬挂工具回合续接：`mid_turn_user` 记录该消息，`resume_turn` 把它的文本附在最后一条工具结果末尾一起交给 CodeBuddy（标记 `[User message sent while the tool was running]`），而不是新建会话
+- 最后一条必须是 `user` 或连续的工具结果，否则 400；当连续 `tool` 结果后面紧跟一条或多条 `user` 消息（客户端在工具执行期间插入的消息）时，仍按悬挂工具回合续接：`mid_turn_user` 记录这些消息的文本，`resume_turn` 把文本附在最后一条工具结果末尾（标记 `[User message sent while the tool was running]`）、把插话消息里的图片并入图片列表一起交给 CodeBuddy，而不是新建会话
+- `tool` 消息内容数组里的 `image_url` data URL 解析为 `ImagePart` 存入 `ToolResult.images`，随 MCP `tools/call` 响应以 `{ "type": "image", "data", "mimeType" }` 块转发给 CodeBuddy（CodeBuddy 会把它转成 `image_url` 送给模型）；文本历史里仍保留占位符
 - 新会话的 prompt：
   - 路由模式（`embed_system_prompt = false`）：system 已是真实系统提示，无历史时直接发最后一条 user；有历史时发 `[Conversation History] ... [Current User Message] ...`
   - 回退模式（`embed_system_prompt = true`）：无历史且 `system_text` 非空时发 `[System Instructions] ... [User Message] ...`；有历史时把 system 块放在历史前
@@ -109,7 +110,7 @@ CodeBuddy 2.186.0 的 `codebuddy --serve` 里，系统提示只能在进程级�
 2. `create_session` 在 `ToolBridge` 注册随机 token 对应的工具目录，并在 ACP `session/new` 的 `mcpServers` 里挂载 `{ "type": "http", "name": "bridge", "url": "http://<bridge>/mcp/<token>", "headers": [] }`。serve 以 `--tools ""` 保持内置工具禁用，`CODEBUDDY_DEFER_TOOL_LOADING=0` 让 MCP 工具直接进入模型工具列表；`--permission-mode dontAsk` 下 MCP 工具可直接调用（实测）。
 3. bridge 的 `/mcp/{token}` 端点实现 MCP JSON-RPC 子集：`initialize`、`notifications/initialized`（202）、`ping`、`tools/list`、`tools/call`；GET 返回 405，CodeBuddy 的 MCP 客户端接受。
 4. 模型调用 MCP `tools/call` 时，HTTP handler 生成 `call_<uuid>`、在 `ToolBridge` 登记一个等待结果的 oneshot，并把调用发给当前回合的 channel。回合循环 `select!` 到该调用后，再等 80ms 收集并行调用，生成 `ToolCall` 列表，然后把 CodeBuddy 的 `RpcStream`、回合锁和清理守卫移入 `SuspendedTurn`（按工具调用 ID 建索引），再向 OpenAI 客户端发出 `ToolCalls`、usage（若有）和 `finish_reason: "tool_calls"`。
-5. 客户端执行工具后发出下一请求，末尾是 `role: "tool"` 消息；`normalize_request` 把它们提取为 `tool_results`。后端按 tool_call_id 取出 `SuspendedTurn`，校验该回合所有挂起调用都有结果，逐一触发 `ToolBridge` 的 oneshot，让挂起的 MCP HTTP 响应返回给 CodeBuddy；然后在**同一个** `session/prompt` SSE 流上继续读取，作为这次请求的新响应流返回。模型继续发起新的工具调用时会再次挂起，直到给出最终文本。
+5. 客户端执行工具后发出下一请求，末尾是 `role: "tool"` 消息（或工具结果后跟一条插话 `user` 消息）；`normalize_request` 把它们提取为 `tool_results` 与可选的 `mid_turn_user`。后端按 tool_call_id 取出 `SuspendedTurn`，校验该回合所有挂起调用都有结果，逐一触发 `ToolBridge` 的 oneshot（结果为 `ToolCallOutput { text, images }`，MCP 端返回 text 块与 image 块），让挂起的 MCP HTTP 响应返回给 CodeBuddy；然后在**同一个** `session/prompt` SSE 流上继续读取，作为这次请求的新响应流返回。模型继续发起新的工具调用时会再次挂起，直到给出最终文本。
 6. 回合最终完成时历史更新为「本次请求的 `all_turns` + 最终 assistant 文本」，会话继续留在池中供后续普通请求复用。挂起回合超过 `session_ttl_secs` 由后台 reaper（30s 周期）清理并取消 session；`SuspendedTurn` 被丢弃时清理守卫会发送 `session/cancel` 并让挂起 MCP 调用返回错误。CodeBuddy MCP 工具默认超时为 1 小时（`MCP_TOOL_TIMEOUT` 可调），足以等待客户端执行和授权。
 
 ## 事件映射

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::openai::ToolDefinition;
+use crate::openai::{ImagePart, ToolDefinition};
 
 /// Incoming MCP `tools/call` waiting to be surfaced as an OpenAI tool call.
 #[derive(Debug)]
@@ -17,6 +17,15 @@ pub struct IncomingToolCall {
     pub name: String,
     /// Parsed JSON arguments object.
     pub arguments: Value,
+}
+
+/// Tool result payload returned to a waiting MCP `tools/call`.
+#[derive(Debug, Clone, Default)]
+pub struct ToolCallOutput {
+    /// Result text returned by the client tool.
+    pub text: String,
+    /// Inline images returned by the client tool.
+    pub images: Vec<ImagePart>,
 }
 
 struct ActiveTurn {
@@ -41,7 +50,7 @@ impl Drop for ActiveTurnGuard {
 pub struct ToolBridge {
     catalogs: StdMutex<HashMap<String, Vec<ToolDefinition>>>,
     active_turns: StdMutex<HashMap<String, ActiveTurn>>,
-    pending_results: StdMutex<HashMap<String, oneshot::Sender<String>>>,
+    pending_results: StdMutex<HashMap<String, oneshot::Sender<ToolCallOutput>>>,
 }
 
 impl Default for ToolBridge {
@@ -130,7 +139,7 @@ impl ToolBridge {
         token: &str,
         name: &str,
         arguments: Value,
-    ) -> Result<String, String> {
+    ) -> Result<ToolCallOutput, String> {
         let known = self
             .catalogs
             .lock()
@@ -166,7 +175,7 @@ impl ToolBridge {
             return Err("chat turn is no longer accepting tool calls".to_string());
         }
         match result_rx.await {
-            Ok(text) => Ok(text),
+            Ok(output) => Ok(output),
             Err(_) => {
                 Err("tool call was cancelled before the client returned a result".to_string())
             }
@@ -174,14 +183,14 @@ impl ToolBridge {
     }
 
     /// Deliver an OpenAI tool result to the waiting MCP call.
-    pub fn resolve_tool_result(&self, tool_call_id: &str, text: String) -> bool {
+    pub fn resolve_tool_result(&self, tool_call_id: &str, output: ToolCallOutput) -> bool {
         let sender = self
             .pending_results
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(tool_call_id);
         match sender {
-            Some(sender) => sender.send(text).is_ok(),
+            Some(sender) => sender.send(output).is_ok(),
             None => false,
         }
     }

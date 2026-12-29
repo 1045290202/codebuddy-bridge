@@ -13,7 +13,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::backend::{AgentBackend, AgentEvent};
 use crate::error::BridgeError;
 use crate::openai::{ChatRequest, ChatTurn, FunctionCall, ToolCall, Usage};
-use crate::tools::{ActiveTurnGuard, IncomingToolCall, ToolBridge};
+use crate::tools::{ActiveTurnGuard, IncomingToolCall, ToolBridge, ToolCallOutput};
 use crate::upstream::acp::{AcpClient, RpcStream};
 
 const TOOL_CALL_GRACE_MS: u64 = 80;
@@ -606,14 +606,20 @@ impl CodeBuddyBackend {
         let last_result = req.tool_results.len().saturating_sub(1);
         let mut all_resolved = true;
         for (index, result) in req.tool_results.iter().enumerate() {
+            let is_last = index == last_result;
             let text = match mid_turn_user {
-                Some(user) if index == last_result => attach_mid_turn_user(&result.text, user),
+                Some(user) if is_last => attach_mid_turn_user(&result.text, user),
                 _ => result.text.clone(),
             };
+            let mut images = result.images.clone();
+            if is_last {
+                images.extend(req.images.iter().cloned());
+            }
+            let output = ToolCallOutput { text, images };
             if !self
                 .inner
                 .tools
-                .resolve_tool_result(&result.tool_call_id, text)
+                .resolve_tool_result(&result.tool_call_id, output)
             {
                 all_resolved = false;
             }

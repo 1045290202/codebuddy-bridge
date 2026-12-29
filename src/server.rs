@@ -25,7 +25,7 @@ use crate::openai::{
     ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ChunkBase, Delta, ToolCall,
     Usage, normalize_request,
 };
-use crate::tools::ToolBridge;
+use crate::tools::{ToolBridge, ToolCallOutput};
 use crate::upstream::acp::AcpClient;
 
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -392,18 +392,33 @@ async fn mcp_endpoint(
                 .unwrap_or_else(|| json!({}));
             tracing::debug!(tool = %name, "MCP tools/call");
             match state.tool_bridge.call_tool(&token, &name, arguments).await {
-                Ok(text) => mcp_result(
-                    id,
-                    json!({
-                        "content": [{ "type": "text", "text": text }],
-                        "isError": false
-                    }),
-                ),
+                Ok(output) => mcp_tool_result(id, output),
                 Err(message) => mcp_error(id, -32603, &message),
             }
         }
         other => mcp_error(id, -32601, &format!("unknown method `{other}`")),
     }
+}
+
+fn mcp_tool_result(id: Value, output: ToolCallOutput) -> Response {
+    let mut content = Vec::new();
+    if !output.text.is_empty() || output.images.is_empty() {
+        content.push(json!({ "type": "text", "text": output.text }));
+    }
+    for image in output.images {
+        content.push(json!({
+            "type": "image",
+            "data": image.data,
+            "mimeType": image.mime_type
+        }));
+    }
+    mcp_result(
+        id,
+        json!({
+            "content": content,
+            "isError": false
+        }),
+    )
 }
 
 fn mcp_result(id: Value, result: Value) -> Response {
