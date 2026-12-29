@@ -214,6 +214,9 @@ pub struct ChatRequest {
     pub tools_fingerprint: String,
     /// Trailing `tool` results continuing a suspended tool turn.
     pub tool_results: Vec<ToolResult>,
+    /// Text of a user message queued right after trailing tool results while
+    /// the tools were still running; delivered as part of the resumed turn.
+    pub mid_turn_user: Option<String>,
 }
 
 /// Token usage in OpenAI format.
@@ -551,27 +554,56 @@ pub fn normalize_request(
     };
     let all_turns: Vec<ChatTurn> = parsed_turns.iter().map(|(turn, _)| turn.clone()).collect();
 
-    let (messages_before, last_user, images, tool_results) = if last_turn.role == "user" {
-        let before = all_turns[..all_turns.len() - 1].to_vec();
-        (before, last_turn, last_images, Vec::new())
-    } else if last_turn.role == "tool" {
-        let mut start = all_turns.len();
-        while start > 0 && all_turns[start - 1].role == "tool" {
-            start -= 1;
-        }
-        let mut tool_results = Vec::new();
-        for turn in &all_turns[start..] {
-            let Some(tool_call_id) = turn.tool_call_id.clone() else {
-                return Err(BridgeError::InvalidRequest(
-                    "tool message must include tool_call_id".to_string(),
-                ));
-            };
-            tool_results.push(ToolResult {
-                tool_call_id,
-                text: turn.text.clone(),
-            });
-        }
-        let last_user = all_turns
+    let len = all_turns.len();
+    let last_role = last_turn.role.as_str();
+    if last_role != "user" && last_role != "tool" {
+        return Err(BridgeError::InvalidRequest(
+            "the last message must have role 'user' or 'tool'".to_string(),
+        ));
+    }
+
+    // Trailing tool results either end the message list or sit right before a
+    // mid-turn user message queued while the tools were running.
+    let tool_end = if last_role == "tool" {
+        len
+    } else if len >= 2 && all_turns[len - 2].role == "tool" {
+        len - 1
+    } else {
+        0
+    };
+    let mut tool_start = tool_end;
+    while tool_start > 0 && all_turns[tool_start - 1].role == "tool" {
+        tool_start -= 1;
+    }
+    let mut tool_results = Vec::new();
+    for turn in &all_turns[tool_start..tool_end] {
+        let Some(tool_call_id) = turn.tool_call_id.clone() else {
+            return Err(BridgeError::InvalidRequest(
+                "tool message must include tool_call_id".to_string(),
+            ));
+        };
+        tool_results.push(ToolResult {
+            tool_call_id,
+            text: turn.text.clone(),
+        });
+    }
+    let mid_turn_user =
+        (last_role == "user" && !tool_results.is_empty()).then(|| last_turn.text.clone());
+
+    let (messages_before, images) = if last_role == "user" {
+        let before_end = if mid_turn_user.is_some() {
+            tool_start
+        } else {
+            len - 1
+        };
+        (all_turns[..before_end].to_vec(), last_images)
+    } else {
+        (all_turns[..tool_start].to_vec(), Vec::new())
+    };
+    let last_user = if last_role == "user" {
+        last_turn
+    } else {
+        all_turns
             .iter()
             .rev()
             .find(|turn| turn.role == "user")
@@ -580,17 +612,7 @@ pub fn normalize_request(
                 BridgeError::InvalidRequest(
                     "messages must contain at least one user message".to_string(),
                 )
-            })?;
-        (
-            all_turns[..start].to_vec(),
-            last_user,
-            Vec::new(),
-            tool_results,
-        )
-    } else {
-        return Err(BridgeError::InvalidRequest(
-            "the last message must have role 'user' or 'tool'".to_string(),
-        ));
+            })?
     };
 
     Ok(ChatRequest {
@@ -610,6 +632,7 @@ pub fn normalize_request(
         tools,
         tools_fingerprint,
         tool_results,
+        mid_turn_user,
     })
 }
 
@@ -931,6 +954,49 @@ mod tests {
         assert_eq!(out.all_turns[1].tool_calls[0].function.name, "Read");
         assert_eq!(out.all_turns[2].tool_call_id.as_deref(), Some("call_1"));
         assert_eq!(out.messages_before.len(), 2);
+    }
+
+    #[test]
+    fn normalizes_user_message_after_tool_results() {
+        let mut assistant = msg("assistant", "");
+        assistant.content = None;
+        assistant.tool_calls = Some(vec![ToolCall {
+            id: "call_1".to_string(),
+            kind: "function".to_string(),
+            function: FunctionCall {
+                name: "Read".to_string(),
+                arguments: "{\"file_path\":\"a.txt\"}".to_string(),
+            },
+        }]);
+        let mut tool = msg("tool", "FILE_BODY");
+        tool.tool_call_id = Some("call_1".to_string());
+        let req = ChatCompletionRequest {
+            model: None,
+            messages: vec![
+                msg("user", "read a.txt"),
+                assistant,
+                tool,
+                msg("user", "also check b.txt"),
+            ],
+            stream: false,
+            stream_options: None,
+            user: None,
+            max_tokens: None,
+            max_completion_tokens: None,
+            tools: None,
+            extra: Map::new(),
+        };
+        let out = normalize_request(req, "hy4.1-flash").unwrap();
+        assert_eq!(
+            out.tool_results,
+            vec![ToolResult {
+                tool_call_id: "call_1".to_string(),
+                text: "FILE_BODY".to_string(),
+            }]
+        );
+        assert_eq!(out.mid_turn_user.as_deref(), Some("also check b.txt"));
+        assert_eq!(out.messages_before.len(), 2);
+        assert_eq!(out.all_turns.len(), 4);
     }
 
     #[test]

@@ -598,12 +598,22 @@ impl CodeBuddyBackend {
             last_used: _,
             cleanup,
         } = turn;
+        let mid_turn_user = req
+            .mid_turn_user
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        let last_result = req.tool_results.len().saturating_sub(1);
         let mut all_resolved = true;
-        for result in &req.tool_results {
+        for (index, result) in req.tool_results.iter().enumerate() {
+            let text = match mid_turn_user {
+                Some(user) if index == last_result => attach_mid_turn_user(&result.text, user),
+                _ => result.text.clone(),
+            };
             if !self
                 .inner
                 .tools
-                .resolve_tool_result(&result.tool_call_id, result.text.clone())
+                .resolve_tool_result(&result.tool_call_id, text)
             {
                 all_resolved = false;
             }
@@ -945,6 +955,15 @@ async fn send_event(
     out.send(Ok(event))
         .await
         .map_err(|_| BridgeError::Protocol("client disconnected".to_string()))
+}
+
+const MID_TURN_USER_MARKER: &str = "[User message sent while the tool was running]";
+
+fn attach_mid_turn_user(tool_text: &str, user_text: &str) -> String {
+    if tool_text.is_empty() {
+        return format!("{MID_TURN_USER_MARKER}\n{user_text}");
+    }
+    format!("{tool_text}\n\n{MID_TURN_USER_MARKER}\n{user_text}")
 }
 
 fn encode_tool_arguments(arguments: &Value) -> String {

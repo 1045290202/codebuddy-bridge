@@ -714,6 +714,79 @@ async fn stream_tool_call_round_trip() {
 }
 
 #[tokio::test]
+async fn resumes_tool_turn_with_mid_turn_user_message() {
+    let (mock, mock_url) = spawn_mock().await;
+    let bridge = spawn_bridge(&mock_url).await;
+    let http = reqwest::Client::new();
+    let tools = read_tools();
+
+    let first = http
+        .post(format!("{bridge}/v1/chat/completions"))
+        .json(&json!({
+            "model": "hy4.1-flash",
+            "stream": true,
+            "tools": &tools,
+            "messages": [{ "role": "user", "content": "read a.txt" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    let first_text = first.text().await.unwrap();
+    let call_id = first_text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| {
+            if data == "[DONE]" {
+                return None;
+            }
+            serde_json::from_str::<Value>(data).ok()
+        })
+        .find_map(|value| {
+            value
+                .pointer("/choices/0/delta/tool_calls/0/id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .expect("tool call id in stream");
+
+    let second = http
+        .post(format!("{bridge}/v1/chat/completions"))
+        .json(&json!({
+            "model": "hy4.1-flash",
+            "stream": true,
+            "tools": &tools,
+            "messages": [
+                { "role": "user", "content": "read a.txt" },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": "Read",
+                            "arguments": "{\"file_path\":\"a.txt\"}"
+                        }
+                    }]
+                },
+                { "role": "tool", "tool_call_id": call_id, "content": "FILE_CONTENT" },
+                { "role": "user", "content": "then list files" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 200);
+    let second_text = second.text().await.unwrap();
+    assert!(second_text.contains("FILE_CONTENT"));
+    assert!(second_text.contains("then list files"));
+    assert!(second_text.contains("\"finish_reason\":\"stop\""));
+    assert_eq!(mock.session_news.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.prompts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn non_stream_tool_call_round_trip() {
     let (mock, mock_url) = spawn_mock().await;
     let bridge = spawn_bridge(&mock_url).await;

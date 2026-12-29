@@ -76,7 +76,7 @@ CodeBuddy 2.186.0 的 `codebuddy --serve` 里，系统提示只能在进程级�
 
 - `system` / `developer` 消息按顺序合并为 `system_text`；内容数组里的多个 text part 之间用换行连接（常见第二段以 `# Session-specific guidance` 开头，不补换行会粘连）
 - 其余消息保留为 `ChatTurn { role, text }`；内容数组里的 `text` 拼接，`image_url` 的 data URL 解析为 `ImagePart` 并在文本历史里写占位符 `[image:<mime>:<hash16>]`，保证下一轮前缀匹配稳定
-- 最后一条必须是 `user`，否则 400
+- 最后一条必须是 `user` 或连续的工具结果，否则 400；当连续 `tool` 结果后面紧跟一条 `user` 消息（客户端在工具执行期间插入的消息）时，仍按悬挂工具回合续接：`mid_turn_user` 记录该消息，`resume_turn` 把它的文本附在最后一条工具结果末尾一起交给 CodeBuddy（标记 `[User message sent while the tool was running]`），而不是新建会话
 - 新会话的 prompt：
   - 路由模式（`embed_system_prompt = false`）：system 已是真实系统提示，无历史时直接发最后一条 user；有历史时发 `[Conversation History] ... [Current User Message] ...`
   - 回退模式（`embed_system_prompt = true`）：无历史且 `system_text` 非空时发 `[System Instructions] ... [User Message] ...`；有历史时把 system 块放在历史前
