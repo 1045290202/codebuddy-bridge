@@ -1,0 +1,55 @@
+# codebuddy-bridge 示例配置
+# 开发时放到工作目录下命名为 codebuddy-bridge.toml；安装版使用 %LOCALAPPDATA%\codebuddy-bridge\codebuddy-bridge.toml（托盘通过 --config 传入）。
+
+[server]
+# OpenAI 兼容服务监听地址
+listen = "127.0.0.1:8321"
+# 可选。非空时 /v1/* 需要请求头 Authorization: Bearer <api_key>
+api_key = ""
+
+[codebuddy]
+# true: 由本程序拉起并托管 `codebuddy --serve`；false: 连接已有服务
+managed = true
+# codebuddy 可执行文件名或路径（Windows 会自动解析 .cmd/.exe）
+bin = "codebuddy"
+# 托管模式下 `codebuddy --serve` 的监听地址与端口
+host = "127.0.0.1"
+port = 8322
+# 外部模式（managed = false）的上游地址；留空则用 http://{host}:{port}
+base_url = ""
+# 外部模式且 serve 开启密码鉴权时填写
+password = ""
+# 隔离模式：用独立的 CODEBUDDY_CONFIG_DIR，不加载本机用户设置、插件、技能、规则和记忆
+isolated_profile = true
+# 隔离配置目录；留空自动使用 %LOCALAPPDATA%\codebuddy-bridge\profile
+profile_dir = ""
+# 传给 --setting-sources；none 表示不加载任何 user/project/local 设置
+setting_sources = "none"
+# 用 --system-prompt 替换 CodeBuddy 内置系统提示词
+strip_builtin_prompt = true
+# 替换后的系统提示词；留空表示用单个空格（等价于空提示）
+system_prompt = ""
+# 把请求里的 system 消息作为真正的系统提示词：每个不同的 system 内容懒启动一个独立 serve（仅 managed 模式）
+use_harness_system_prompt = true
+# 同时保留的按 system prompt 区分的 serve 实例上限
+max_upstreams = 4
+# 跳过内置插件市场（CODEBUDDY_SKIP_BUILTIN_MARKETPLACE=1）
+skip_builtin_marketplace = true
+
+# 会话默认工作目录；留 "." 且隔离模式时自动使用 <profile>/workdir
+cwd = "."
+# 模型列表与默认模型实时取自 CodeBuddy 账号（session/new 的 availableModels / currentModelId），无需在此配置
+# 用 `--tools ""` 禁用 CodeBuddy 内置工具；客户端请求里的 OpenAI tools 仍经 bridge 本地 MCP 端点转发
+disable_tools = true
+# 是否把会话 transcript 写入 ~/.codebuddy/projects
+persist_sessions = false
+# 传给 serve 的默认权限模式
+permission_mode = "dontAsk"
+# 追加给 `codebuddy --serve` 的额外参数
+extra_args = []
+# 流式响应等待上游事件的空闲超时（秒）
+stream_idle_timeout_secs = 120
+# 会话池空闲淘汰时间（秒）
+session_ttl_secs = 1800
+# 会话池最大会话数
+max_sessions = 64

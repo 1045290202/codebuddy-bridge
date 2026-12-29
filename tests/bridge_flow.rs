@@ -1,0 +1,779 @@
+//! End-to-end bridge tests against an in-process mock of `codebuddy --serve`.
+
+use std::convert::Infallible;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Json;
+use axum::Router;
+use axum::extract::State;
+use axum::http::HeaderMap;
+use axum::response::sse::{Event, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use futures_util::stream;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+
+use codebuddy_bridge::backend::catalog::ModelCatalog;
+use codebuddy_bridge::backend::codebuddy::{CodeBuddyBackend, CodeBuddyBackendConfig};
+use codebuddy_bridge::server::{AppState, HealthTarget, build_router};
+use codebuddy_bridge::tools::ToolBridge;
+use codebuddy_bridge::upstream::acp::AcpClient;
+
+struct MockState {
+    prompts: AtomicUsize,
+    session_news: AtomicUsize,
+    last_prompt_text: Mutex<String>,
+    mcp_url: Mutex<Option<String>>,
+    mcp_tools: Mutex<Vec<String>>,
+    tool_prompt_used: AtomicBool,
+    current_model: String,
+    available_models: Vec<Value>,
+}
+
+impl Default for MockState {
+    fn default() -> Self {
+        Self {
+            prompts: AtomicUsize::new(0),
+            session_news: AtomicUsize::new(0),
+            last_prompt_text: Mutex::new(String::new()),
+            mcp_url: Mutex::new(None),
+            mcp_tools: Mutex::new(Vec::new()),
+            tool_prompt_used: AtomicBool::new(false),
+            current_model: "hy4.1-flash".to_string(),
+            available_models: vec![
+                json!({ "modelId": "hy4.1-flash", "name": "Hy4.1 flash" }),
+                json!({ "modelId": "glm-5.4", "name": "GLM-5.4" }),
+            ],
+        }
+    }
+}
+
+async fn spawn_mock() -> (Arc<MockState>, String) {
+    spawn_mock_with(MockState::default()).await
+}
+
+async fn spawn_mock_with(state: MockState) -> (Arc<MockState>, String) {
+    let state = Arc::new(state);
+    let app = Router::new()
+        .route(
+            "/api/v1/health",
+            get(|| async { Json(json!({ "data": { "status": "ok" } })) }),
+        )
+        .route(
+            "/api/v1/acp/connect",
+            post(|| async { Json(json!({ "connectionId": "conn-test" })) }),
+        )
+        .route("/api/v1/acp", post(mock_acp))
+        .with_state(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (state, format!("http://{addr}"))
+}
+
+async fn mock_acp(
+    State(state): State<Arc<MockState>>,
+    headers: HeaderMap,
+    Json(req): Json<Value>,
+) -> Response {
+    assert_eq!(
+        headers
+            .get("x-codebuddy-request")
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    assert_eq!(
+        headers
+            .get("acp-connection-id")
+            .and_then(|v| v.to_str().ok()),
+        Some("conn-test")
+    );
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+    match req
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+    {
+        "initialize" => sse_many(vec![json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "protocolVersion": 1 }
+        })]),
+        "session/new" => {
+            state.session_news.fetch_add(1, Ordering::SeqCst);
+            if let Some(url) = req
+                .pointer("/params/mcpServers/0/url")
+                .and_then(Value::as_str)
+            {
+                *state.mcp_url.lock().unwrap() = Some(url.to_string());
+            }
+            sse_many(vec![
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "sess-1",
+                        "update": { "sessionUpdate": "config_option_update", "configOptions": [] }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "sessionId": "sess-1",
+                        "models": {
+                            "currentModelId": state.current_model,
+                            "availableModels": state.available_models
+                        },
+                        "modes": {},
+                        "configOptions": []
+                    }
+                }),
+            ])
+        }
+        "session/set_model" => sse_many(vec![json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "modelId": req.pointer("/params/modelId").cloned().unwrap_or(Value::Null) }
+        })]),
+        "session/prompt" => {
+            state.prompts.fetch_add(1, Ordering::SeqCst);
+            let text = req
+                .pointer("/params/prompt/0/text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            *state.last_prompt_text.lock().unwrap() = text;
+            let mcp_url = state.mcp_url.lock().unwrap().clone();
+            let use_tools =
+                mcp_url.is_some() && !state.tool_prompt_used.swap(true, Ordering::SeqCst);
+            if let Some(mcp_url) = mcp_url.filter(|_| use_tools) {
+                let state = state.clone();
+                let events = async_stream::stream! {
+                    let http = reqwest::Client::new();
+                    if let Ok(resp) = http
+                        .post(&mcp_url)
+                        .json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "tools/list"
+                        }))
+                        .send()
+                        .await
+                    {
+                        if let Ok(value) = resp.json::<Value>().await {
+                            let names: Vec<String> = value
+                                .pointer("/result/tools")
+                                .and_then(Value::as_array)
+                                .map(|tools| {
+                                    tools
+                                        .iter()
+                                        .filter_map(|tool| {
+                                            tool.get("name").and_then(Value::as_str).map(str::to_string)
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            *state.mcp_tools.lock().unwrap() = names;
+                        }
+                    }
+                    let result_text = match http
+                        .post(&mcp_url)
+                        .json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "Read",
+                                "arguments": { "file_path": "a.txt" }
+                            }
+                        }))
+                        .send()
+                        .await
+                    {
+                        Ok(resp) => match resp.json::<Value>().await {
+                            Ok(value) => value
+                                .pointer("/result/content/0/text")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            Err(err) => format!("mcp result error: {err}"),
+                        },
+                        Err(err) => format!("mcp error: {err}"),
+                    };
+                    yield Ok::<_, Infallible>(
+                        Event::default().event("message").data(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "sess-1",
+                                    "update": {
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": {
+                                            "type": "text",
+                                            "text": format!("tool said: {result_text}")
+                                        }
+                                    }
+                                }
+                            })
+                            .to_string(),
+                        ),
+                    );
+                    yield Ok(
+                        Event::default().event("message").data(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "stopReason": "end_turn",
+                                    "_meta": { "codebuddy.ai/finishReason": "stop" }
+                                }
+                            })
+                            .to_string(),
+                        ),
+                    );
+                };
+                return Sse::new(events).into_response();
+            }
+            sse_many(vec![
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "sess-1",
+                        "update": { "sessionUpdate": "usage_update", "used": 10, "size": 100 }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "sess-1",
+                        "update": {
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": { "type": "text", "text": "think" }
+                        }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "sess-1",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": "你" }
+                        }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "sess-1",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": "好" }
+                        }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "sess-1",
+                        "update": {
+                            "sessionUpdate": "usage_update",
+                            "used": 30,
+                            "size": 100,
+                            "_meta": {
+                                "codebuddy.ai/messageId": "m1",
+                                "usage": {
+                                    "prompt_tokens": 10,
+                                    "completion_tokens": 5,
+                                    "total_tokens": 15
+                                }
+                            }
+                        }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "stopReason": "end_turn",
+                        "_meta": { "codebuddy.ai/finishReason": "stop" }
+                    }
+                }),
+            ])
+        }
+        "session/cancel" => sse_many(vec![]),
+        other => sse_many(vec![json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("unknown method {other}") }
+        })]),
+    }
+}
+
+fn sse_many(items: Vec<Value>) -> Response {
+    let events = stream::iter(items.into_iter().map(|value| {
+        Ok::<_, Infallible>(Event::default().event("message").data(value.to_string()))
+    }));
+    Sse::new(events).into_response()
+}
+
+async fn spawn_bridge(mock_url: &str) -> String {
+    spawn_bridge_with_key(mock_url, None).await
+}
+
+async fn spawn_bridge_with_key(mock_url: &str, api_key: Option<&str>) -> String {
+    spawn_bridge_with_client(mock_url, api_key, |client| {
+        ModelCatalog::live_single(client, ".".to_string())
+    })
+    .await
+}
+
+async fn spawn_bridge_with_client(
+    mock_url: &str,
+    api_key: Option<&str>,
+    catalog: impl FnOnce(Arc<AcpClient>) -> ModelCatalog,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bridge_url = format!("http://{addr}");
+    let client = Arc::new(AcpClient::new(mock_url.to_string(), None).unwrap());
+    client.ensure_connected().await.unwrap();
+    let tool_bridge = Arc::new(ToolBridge::new());
+    let backend = Arc::new(CodeBuddyBackend::new(
+        client.clone(),
+        tool_bridge.clone(),
+        CodeBuddyBackendConfig {
+            cwd: ".".to_string(),
+            idle_timeout: Duration::from_secs(5),
+            session_ttl: Duration::from_secs(60),
+            max_sessions: 4,
+            embed_system_prompt: true,
+            mcp_base_url: bridge_url.clone(),
+        },
+    ));
+    let models = catalog(client.clone());
+    let state = Arc::new(AppState {
+        backend,
+        health: HealthTarget::Static(client),
+        models,
+        api_key: api_key.map(str::to_string),
+        created: codebuddy_bridge::unix_now(),
+        tool_bridge,
+    });
+    let app = build_router(state);
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    bridge_url
+}
+
+#[tokio::test]
+async fn non_stream_chat_completion() {
+    let (mock, mock_url) = spawn_mock().await;
+    let bridge = spawn_bridge(&mock_url).await;
+    let http = reqwest::Client::new();
+
+    let resp = http
+        .post(format!("{bridge}/v1/chat/completions"))
+        .json(&json!({
+            "model": "codebuddy/hy4.1-flash",
+            "messages": [
+                { "role": "system", "content": "be brief" },
+                { "role": "user", "content": "hi" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["object"], "chat.completion");
+    assert_eq!(body["model"], "hy4.1-flash");
+    assert_eq!(body["choices"][0]["message"]["content"], "你好");
+    assert_eq!(body["choices"][0]["message"]["reasoning_content"], "think");
+    assert_eq!(body["choices"][0]["finish_reason"], "stop");
+    assert_eq!(body["usage"]["prompt_tokens"], 10);
+    assert_eq!(body["usage"]["completion_tokens"], 5);
+    assert_eq!(body["usage"]["total_tokens"], 15);
+
+    assert_eq!(mock.session_news.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.prompts.load(Ordering::SeqCst), 1);
+    let prompt = mock.last_prompt_text.lock().unwrap().clone();
+    assert!(prompt.contains("[System Instructions]\nbe brief"));
+}
+
+#[tokio::test]
+async fn stream_chat_reuses_session_and_emits_usage() {
+    let (mock, mock_url) = spawn_mock().await;
+    let bridge = spawn_bridge(&mock_url).await;
+    let http = reqwest::Client::new();
+
+    let first = http
+        .post(format!("{bridge}/v1/chat/completions"))
+        .json(&json!({
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    let first_body: Value = first.json().await.unwrap();
+    assert_eq!(first_body["model"], "hy4.1-flash");
+    assert_eq!(first_body["choices"][0]["message"]["content"], "你好");
+
+    let resp = http
+        .post(format!("{bridge}/v1/chat/completions"))
+        .json(&json!({
+            "model": "hy4.1-flash",
+            "stream": true,
+            "stream_options": { "include_usage": true },
+            "messages": [
+                { "role": "user", "content": "hi" },
+                { "role": "assistant", "content": "你好" },
+                { "role": "user", "content": "next" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let text = resp.text().await.unwrap();
+
+    assert!(text.contains("\"role\":\"assistant\""));
+    assert!(text.contains("\"content\":\"你\""));
+    assert!(text.contains("\"content\":\"好\""));
+    assert!(text.contains("\"reasoning_content\":\"think\""));
+    assert!(text.contains("\"finish_reason\":\"stop\""));
+    assert!(
+        text.contains(
+            "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}"
+        )
+    );
+    assert!(text.contains("data: [DONE]"));
+
+    // One session/new for the model catalog default lookup + one chat session.
+    assert_eq!(mock.session_news.load(Ordering::SeqCst), 2);
+    assert_eq!(mock.prompts.load(Ordering::SeqCst), 2);
+    assert_eq!(*mock.last_prompt_text.lock().unwrap(), "next");
+}
+
+#[tokio::test]
+async fn rejects_invalid_requests_with_openai_error() {
+    let (_mock, mock_url) = spawn_mock().await;
+    let bridge = spawn_bridge(&mock_url).await;
+    let http = reqwest::Client::new();
+
+    let resp = http
+        .post(format!("{bridge}/v1/chat/completions"))
+        .json(&json!({
+            "messages": [{ "role": "assistant", "content": "no user turn" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+}
+
+#[tokio::test]
+async fn lists_live_models_from_upstream_and_caches() {
+    let (mock, mock_url) = spawn_mock().await;
+    let bridge = spawn_bridge_with_client(&mock_url, None, |client| {
+        ModelCatalog::live_single(client, ".".to_string())
+    })
+    .await;
+    let http = reqwest::Client::new();
+
+    let first = http
+        .get(format!("{bridge}/v1/models"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    let body: Value = first.json().await.unwrap();
+    assert_eq!(body["object"], "list");
+    assert_eq!(body["data"][0]["id"], "hy4.1-flash");
+    assert_eq!(body["data"][0]["name"], "Hy4.1 flash");
+    assert_eq!(body["data"][1]["id"], "glm-5.4");
+    assert_eq!(mock.session_news.load(Ordering::SeqCst), 1);
+
+    let second = http
+        .get(format!("{bridge}/v1/models"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 200);
+    assert_eq!(mock.session_news.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn omitted_model_uses_upstream_current_model() {
+    let (mock, mock_url) = spawn_mock_with(MockState {
+        current_model: "glm-5.4".to_string(),
+        ..MockState::default()
+    })
+    .await;
+    let bridge = spawn_bridge(&mock_url).await;
+    let http = reqwest::Client::new();
+
+    let resp = http
+        .post(format!("{bridge}/v1/chat/completions"))
+        .json(&json!({ "messages": [{ "role": "user", "content": "hi" }] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["model"], "glm-5.4");
+    assert_eq!(mock.session_news.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn enforces_bearer_token_when_configured() {
+    let (_mock, mock_url) = spawn_mock().await;
+    let bridge = spawn_bridge_with_key(&mock_url, Some("secret")).await;
+    let http = reqwest::Client::new();
+
+    let unauthorized = http
+        .get(format!("{bridge}/v1/models"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), 401);
+    let body: Value = unauthorized.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "authentication_error");
+
+    let authorized = http
+        .get(format!("{bridge}/v1/models"))
+        .bearer_auth("secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(authorized.status(), 200);
+    let body: Value = authorized.json().await.unwrap();
+    assert_eq!(body["data"][0]["id"], "hy4.1-flash");
+}
+
+fn read_tools() -> Value {
+    json!([{
+        "type": "function",
+        "function": {
+            "name": "Read",
+            "description": "read a file",
+            "parameters": {
+                "type": "object",
+                "properties": { "file_path": { "type": "string" } },
+                "required": ["file_path"]
+            }
+        }
+    }])
+}
+
+#[tokio::test]
+async fn stream_tool_call_round_trip() {
+    let (mock, mock_url) = spawn_mock().await;
+    let bridge = spawn_bridge(&mock_url).await;
+    let http = reqwest::Client::new();
+    let tools = read_tools();
+
+    let first = http
+        .post(format!("{bridge}/v1/chat/completions"))
+        .json(&json!({
+            "model": "hy4.1-flash",
+            "stream": true,
+            "tools": &tools,
+            "messages": [{ "role": "user", "content": "read a.txt" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    let first_text = first.text().await.unwrap();
+
+    let mut call_id = None;
+    let mut arguments = None;
+    for line in first_text.lines() {
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        if data == "[DONE]" {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        if let Some(tool) = value.pointer("/choices/0/delta/tool_calls/0") {
+            call_id = tool.get("id").and_then(Value::as_str).map(str::to_string);
+            arguments = tool
+                .pointer("/function/arguments")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+        }
+    }
+    let call_id = call_id.expect("tool call id in stream");
+    assert!(call_id.starts_with("call_"));
+    assert_eq!(arguments.as_deref(), Some("{\"file_path\":\"a.txt\"}"));
+    assert!(first_text.contains("\"finish_reason\":\"tool_calls\""));
+    assert!(first_text.contains("data: [DONE]"));
+
+    let mut mcp_tools = Vec::new();
+    for _ in 0..50 {
+        mcp_tools = mock.mcp_tools.lock().unwrap().clone();
+        if !mcp_tools.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(mcp_tools, vec!["Read".to_string()]);
+    assert_eq!(mock.session_news.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.prompts.load(Ordering::SeqCst), 1);
+
+    let second = http
+        .post(format!("{bridge}/v1/chat/completions"))
+        .json(&json!({
+            "model": "hy4.1-flash",
+            "stream": true,
+            "tools": &tools,
+            "messages": [
+                { "role": "user", "content": "read a.txt" },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": "Read",
+                            "arguments": "{\"file_path\":\"a.txt\"}"
+                        }
+                    }]
+                },
+                { "role": "tool", "tool_call_id": call_id, "content": "FILE_CONTENT" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 200);
+    let second_text = second.text().await.unwrap();
+    assert!(second_text.contains("tool said: FILE_CONTENT"));
+    assert!(second_text.contains("\"finish_reason\":\"stop\""));
+    assert!(second_text.contains("data: [DONE]"));
+    assert_eq!(mock.session_news.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.prompts.load(Ordering::SeqCst), 1);
+
+    let third = http
+        .post(format!("{bridge}/v1/chat/completions"))
+        .json(&json!({
+            "model": "hy4.1-flash",
+            "stream": true,
+            "tools": &tools,
+            "messages": [
+                { "role": "user", "content": "read a.txt" },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": "Read",
+                            "arguments": "{\"file_path\":\"a.txt\"}"
+                        }
+                    }]
+                },
+                { "role": "tool", "tool_call_id": call_id, "content": "FILE_CONTENT" },
+                { "role": "assistant", "content": "tool said: FILE_CONTENT" },
+                { "role": "user", "content": "thanks" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(third.status(), 200);
+    let third_text = third.text().await.unwrap();
+    assert!(third_text.contains("\"content\":\"你\""));
+    assert!(third_text.contains("\"finish_reason\":\"stop\""));
+    assert_eq!(mock.session_news.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.prompts.load(Ordering::SeqCst), 2);
+    assert_eq!(*mock.last_prompt_text.lock().unwrap(), "thanks");
+}
+
+#[tokio::test]
+async fn non_stream_tool_call_round_trip() {
+    let (mock, mock_url) = spawn_mock().await;
+    let bridge = spawn_bridge(&mock_url).await;
+    let http = reqwest::Client::new();
+    let tools = read_tools();
+
+    let first = http
+        .post(format!("{bridge}/v1/chat/completions"))
+        .json(&json!({
+            "model": "hy4.1-flash",
+            "tools": &tools,
+            "messages": [{ "role": "user", "content": "read a.txt" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    let first_body: Value = first.json().await.unwrap();
+    assert_eq!(first_body["choices"][0]["finish_reason"], "tool_calls");
+    let tool_call = &first_body["choices"][0]["message"]["tool_calls"][0];
+    assert_eq!(tool_call["type"], "function");
+    assert_eq!(tool_call["function"]["name"], "Read");
+    assert_eq!(
+        tool_call["function"]["arguments"],
+        "{\"file_path\":\"a.txt\"}"
+    );
+    let call_id = tool_call["id"].as_str().unwrap().to_string();
+
+    let second = http
+        .post(format!("{bridge}/v1/chat/completions"))
+        .json(&json!({
+            "model": "hy4.1-flash",
+            "tools": &tools,
+            "messages": [
+                { "role": "user", "content": "read a.txt" },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": "Read",
+                            "arguments": "{\"file_path\":\"a.txt\"}"
+                        }
+                    }]
+                },
+                { "role": "tool", "tool_call_id": call_id, "content": "FILE_CONTENT" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 200);
+    let second_body: Value = second.json().await.unwrap();
+    assert_eq!(
+        second_body["choices"][0]["message"]["content"],
+        "tool said: FILE_CONTENT"
+    );
+    assert_eq!(second_body["choices"][0]["finish_reason"], "stop");
+    assert_eq!(mock.session_news.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.prompts.load(Ordering::SeqCst), 1);
+}
