@@ -11,6 +11,7 @@ pub mod openai;
 pub mod server;
 pub mod sse;
 pub mod tools;
+pub mod update;
 pub mod upstream;
 
 use std::time::{SystemTime, UNIX_EPOCH};

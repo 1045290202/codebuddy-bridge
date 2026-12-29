@@ -8,6 +8,7 @@
 - 支持普通/流式对话、思考过程（`reasoning_content`）、token 用量和 OpenAI 工具调用
 - 模型列表和默认模型实时跟随 CodeBuddy 账号，无需在配置里写死模型名
 - 常驻系统托盘，支持开机自启动、状态查看、配置/日志打开、异常自动重启
+- 自动从 GitHub Releases 检查更新（每天一次，也可右键托盘手动「检查更新」），支持直接下载安装包升级
 - 安装包不包含 CodeBuddy CLI 本体，使用前需自行安装并登录 CodeBuddy CLI
 
 ## 怎么用

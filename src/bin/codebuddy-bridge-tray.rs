@@ -31,6 +31,9 @@ mod imp {
 
     use codebuddy_bridge::config::{CodeBuddyConfig, Config};
     use codebuddy_bridge::unix_now;
+    use codebuddy_bridge::update::{
+        ReleaseInfo, current_version, download_installer, fetch_latest_release, is_newer,
+    };
     use codebuddy_bridge::upstream::process::resolve_codebuddy_command;
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, GlobalFree, HANDLE, HWND, LPARAM, LRESULT,
@@ -50,19 +53,19 @@ mod imp {
     };
     use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CreateMutexW};
     use windows_sys::Win32::UI::Shell::{
-        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
-        Shell_NotifyIconW, ShellExecuteW,
+        NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+        NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
         DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, HICON, HMENU,
-        IDI_APPLICATION, IMAGE_ICON, KillTimer, LR_LOADFROMFILE, LoadIconW, LoadImageW,
-        MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MF_CHECKED, MF_DISABLED,
-        MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MessageBoxW, PostMessageW, PostQuitMessage,
-        RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SW_SHOWNORMAL,
-        SetForegroundWindow, SetTimer, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-        TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
-        WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+        IDI_APPLICATION, IDNO, IDYES, IMAGE_ICON, KillTimer, LR_LOADFROMFILE, LoadIconW,
+        LoadImageW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_YESNOCANCEL,
+        MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MessageBoxW,
+        PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON,
+        SM_CYSMICON, SW_SHOWNORMAL, SetForegroundWindow, SetTimer, TPM_NONOTIFY, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
+        WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
     };
     use winreg::RegKey;
     use winreg::enums::HKEY_CURRENT_USER;
@@ -75,11 +78,19 @@ mod imp {
 
     const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
     const WM_BRIDGE_EXIT: u32 = WM_APP + 2;
+    const WM_UPDATE_CHECKED: u32 = WM_APP + 3;
+    const WM_UPDATE_DOWNLOADED: u32 = WM_APP + 4;
     const TRAY_ICON_ID: u32 = 1;
     const TIMER_RESTART: usize = 1;
+    const TIMER_UPDATE_CHECK: usize = 2;
     const CF_UNICODETEXT: u32 = 13;
     const MAX_AUTO_RESTARTS: u32 = 3;
     const RESTART_DELAY_MS: u32 = 2500;
+    const INITIAL_UPDATE_CHECK_MS: u32 = 15_000;
+    const PERIODIC_UPDATE_CHECK_MS: u32 = 24 * 3600 * 1000;
+    const UPDATE_CHECK_INTERVAL_SECS: i64 = 24 * 3600;
+    const UPDATE_SETTINGS_KEY: &str = r"Software\CodeBuddyBridge";
+    const UPDATE_LAST_CHECK_VALUE: &str = "LastUpdateCheck";
 
     const CMD_COPY_URL: u32 = 1001;
     const CMD_STATUS: u32 = 1002;
@@ -88,6 +99,7 @@ mod imp {
     const CMD_RESTART: u32 = 1005;
     const CMD_TOGGLE_AUTOSTART: u32 = 1006;
     const CMD_EXIT: u32 = 1007;
+    const CMD_CHECK_UPDATE: u32 = 1008;
 
     static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
@@ -102,6 +114,18 @@ mod imp {
         api_url: String,
         config_error: Option<String>,
         cli_status: String,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum UpdateActivity {
+        Idle,
+        Checking,
+        Downloading,
+    }
+
+    struct CheckFinished {
+        manual: bool,
+        result: Result<ReleaseInfo, String>,
     }
 
     struct TrayState {
@@ -121,6 +145,8 @@ mod imp {
         generation: u64,
         auto_restarts: u32,
         shutting_down: bool,
+        update_activity: UpdateActivity,
+        available_update: Option<ReleaseInfo>,
     }
 
     thread_local! {
@@ -309,7 +335,11 @@ mod imp {
         if state.info.config_error.is_some() {
             return "CodeBuddy Bridge · 配置错误\n请检查配置文件".to_string();
         }
-        format!("{}\n{}", headline(state), state.info.api_url)
+        let mut tip = format!("{}\n{}", headline(state), state.info.api_url);
+        if let Some(update) = &state.available_update {
+            tip.push_str(&format!("\n发现新版本 v{}", update.version));
+        }
+        tip
     }
 
     fn notify_data(hwnd: HWND, flags: u32, icon: HICON, tip: &str) -> NOTIFYICONDATAW {
@@ -560,6 +590,341 @@ mod imp {
         }
     }
 
+    fn show_info(hwnd: HWND, message: &str) {
+        let text = wide(message);
+        let caption = wide("CodeBuddy Bridge 更新");
+        unsafe {
+            MessageBoxW(
+                hwnd,
+                text.as_ptr(),
+                caption.as_ptr(),
+                MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
+            );
+        }
+    }
+
+    fn tray_balloon(state: &TrayState, title: &str, text: &str) {
+        let mut data = notify_data(state.hwnd, NIF_INFO, state.hicon, "");
+        let mut info_buf = [0u16; 256];
+        for (slot, ch) in info_buf.iter_mut().zip(text.encode_utf16().take(255)) {
+            *slot = ch;
+        }
+        data.szInfo = info_buf;
+        let mut title_buf = [0u16; 64];
+        for (slot, ch) in title_buf.iter_mut().zip(title.encode_utf16().take(63)) {
+            *slot = ch;
+        }
+        data.szInfoTitle = title_buf;
+        data.dwInfoFlags = NIIF_INFO;
+        unsafe {
+            Shell_NotifyIconW(NIM_MODIFY, &data);
+        }
+    }
+
+    fn open_url(url: &str) {
+        let op = wide("open");
+        let target = wide(url);
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+
+    fn run_async<F, T>(future: F) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("failed to build tokio runtime for update task");
+        rt.block_on(future)
+    }
+
+    fn last_auto_check_secs() -> i64 {
+        RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(UPDATE_SETTINGS_KEY)
+            .ok()
+            .and_then(|key| key.get_value::<String, _>(UPDATE_LAST_CHECK_VALUE).ok())
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(0)
+    }
+
+    fn record_auto_check() {
+        if let Ok((key, _)) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(UPDATE_SETTINGS_KEY) {
+            let _ = key.set_value(UPDATE_LAST_CHECK_VALUE, &unix_now().to_string());
+        }
+    }
+
+    fn post_box<T>(hwnd: HWND, msg: u32, value: Box<T>) {
+        let ptr = Box::into_raw(value);
+        let posted = unsafe { PostMessageW(hwnd, msg, 0, ptr as isize) } != 0;
+        if !posted {
+            unsafe { drop(Box::from_raw(ptr)) };
+        }
+    }
+
+    fn spawn_update_check(hwnd: HWND, manual: bool) {
+        let hwnd_addr = hwnd as usize;
+        thread::spawn(move || {
+            let result = run_async(async {
+                fetch_latest_release(Duration::from_secs(20))
+                    .await
+                    .map_err(|err| format!("{err:#}"))
+            });
+            post_box(
+                hwnd_addr as HWND,
+                WM_UPDATE_CHECKED,
+                Box::new(CheckFinished { manual, result }),
+            );
+        });
+    }
+
+    fn maybe_auto_check(hwnd: HWND) {
+        if unix_now() - last_auto_check_secs() < UPDATE_CHECK_INTERVAL_SECS {
+            return;
+        }
+        let started = with_state(|state| {
+            if state.shutting_down || state.update_activity != UpdateActivity::Idle {
+                false
+            } else {
+                state.update_activity = UpdateActivity::Checking;
+                true
+            }
+        })
+        .unwrap_or(false);
+        if started {
+            record_auto_check();
+            append_log(
+                &default_data_dir(),
+                "tray.log",
+                "starting scheduled update check",
+            );
+            spawn_update_check(hwnd, false);
+        }
+    }
+
+    fn prompt_update(hwnd: HWND, info: &ReleaseInfo) {
+        let notes_raw = if info.notes.trim().is_empty() {
+            "（详情见 GitHub 发布页面）".to_string()
+        } else {
+            info.notes.trim().to_string()
+        };
+        let notes: String = notes_raw.chars().take(1200).collect();
+        let ellipsis = if notes_raw.chars().count() > 1200 {
+            "..."
+        } else {
+            ""
+        };
+
+        if info.asset_url.is_none() {
+            let text = wide(&format!(
+                "发现新版本 v{}（当前版本 v{}）\n\n更新说明：\n{}{}\n\n发布页未附带安装包资产，点击「是」打开浏览器到 GitHub 发布页查看（或点击「取消」关闭）。",
+                info.version,
+                current_version(),
+                notes,
+                ellipsis
+            ));
+            let caption = wide("CodeBuddy Bridge 发现新版本");
+            let ret = unsafe {
+                MessageBoxW(
+                    hwnd,
+                    text.as_ptr(),
+                    caption.as_ptr(),
+                    MB_YESNOCANCEL | MB_ICONINFORMATION | MB_SETFOREGROUND,
+                )
+            };
+            if ret == IDYES {
+                open_url(&info.html_url);
+            }
+            return;
+        }
+
+        let text = wide(&format!(
+            "发现新版本 v{}（当前版本 v{}）\n\n更新说明：\n{}{}\n\n点击「是」立即下载安装包并启动安装程序（安装期间服务会重启）；\n点击「否」用浏览器打开发布页手动下载；\n点击「取消」稍后再更新。",
+            info.version,
+            current_version(),
+            notes,
+            ellipsis
+        ));
+        let caption = wide("CodeBuddy Bridge 发现新版本");
+        let choice = unsafe {
+            MessageBoxW(
+                hwnd,
+                text.as_ptr(),
+                caption.as_ptr(),
+                MB_YESNOCANCEL | MB_ICONINFORMATION | MB_SETFOREGROUND,
+            )
+        };
+        if choice == IDYES {
+            begin_download(hwnd, info);
+        } else if choice == IDNO {
+            open_url(&info.html_url);
+        }
+    }
+
+    fn begin_download(hwnd: HWND, info: &ReleaseInfo) {
+        let Some(url) = info.asset_url.clone() else {
+            open_url(&info.html_url);
+            return;
+        };
+        let safe_version: String = info
+            .version
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+            .collect();
+        let dest = std::env::temp_dir().join(format!("CodeBuddyBridge-Setup-{safe_version}.exe"));
+        with_state(|state| {
+            state.update_activity = UpdateActivity::Downloading;
+            tray_balloon(
+                state,
+                "正在下载更新",
+                &format!(
+                    "正在后台下载 v{} 安装包，下载完成后将自动启动安装程序。",
+                    info.version
+                ),
+            );
+        });
+        append_log(
+            &default_data_dir(),
+            "tray.log",
+            &format!("downloading update v{} from {url}", info.version),
+        );
+        let hwnd_addr = hwnd as usize;
+        thread::spawn(move || {
+            let result = run_async(download_installer(&url, &dest))
+                .map(|_| dest)
+                .map_err(|err| format!("{err:#}"));
+            post_box(hwnd_addr as HWND, WM_UPDATE_DOWNLOADED, Box::new(result));
+        });
+    }
+
+    fn handle_update_checked(hwnd: HWND, finished: Box<CheckFinished>) {
+        with_state(|state| state.update_activity = UpdateActivity::Idle);
+        match finished.result {
+            Ok(info) if is_newer(&info.tag, current_version()) => {
+                append_log(
+                    &default_data_dir(),
+                    "tray.log",
+                    &format!("update available: {}", info.tag),
+                );
+                with_state(|state| {
+                    state.available_update = Some(info.clone());
+                    tray_refresh_tip(state);
+                });
+                if finished.manual {
+                    prompt_update(hwnd, &info);
+                } else {
+                    with_state(|state| {
+                        tray_balloon(
+                            state,
+                            "发现 CodeBuddy Bridge 新版本",
+                            &format!(
+                                "新版本 v{} 已发布（当前 v{}），点击此气泡或右键托盘菜单进行更新。",
+                                info.version,
+                                current_version()
+                            ),
+                        );
+                    });
+                }
+            }
+            Ok(info) => {
+                with_state(|state| {
+                    state.available_update = None;
+                    tray_refresh_tip(state);
+                });
+                if finished.manual {
+                    show_info(
+                        hwnd,
+                        &format!(
+                            "当前已是最新版本。\n\n当前版本：v{}\nGitHub 最新发布：{}",
+                            current_version(),
+                            info.tag
+                        ),
+                    );
+                }
+            }
+            Err(err) => {
+                append_log(
+                    &default_data_dir(),
+                    "tray.log",
+                    &format!("update check failed: {err}"),
+                );
+                if finished.manual {
+                    show_error(
+                        hwnd,
+                        &format!(
+                            "检查更新失败：{err}\n\n请确认网络可以访问 github.com（必要时开启系统代理）。"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    fn handle_update_downloaded(hwnd: HWND, result: Result<PathBuf, String>) {
+        with_state(|state| state.update_activity = UpdateActivity::Idle);
+        let path = match result {
+            Ok(path) => path,
+            Err(err) => {
+                append_log(
+                    &default_data_dir(),
+                    "tray.log",
+                    &format!("update download failed: {err}"),
+                );
+                show_error(hwnd, &format!("下载安装包失败：{err}"));
+                return;
+            }
+        };
+        append_log(
+            &default_data_dir(),
+            "tray.log",
+            &format!("launching installer {}", path.display()),
+        );
+        match Command::new(&path).spawn() {
+            Ok(_) => request_exit(hwnd),
+            Err(err) => show_error(
+                hwnd,
+                &format!(
+                    "安装包已下载到 {}，但启动失败：{err}\n请手动双击运行该文件完成更新。",
+                    path.display()
+                ),
+            ),
+        }
+    }
+
+    fn handle_check_update_command(hwnd: HWND) {
+        enum NextAction {
+            ShowMessage(&'static str),
+            Prompt(ReleaseInfo),
+            StartCheck,
+        }
+        let next = with_state(|state| {
+            if state.update_activity == UpdateActivity::Downloading {
+                NextAction::ShowMessage("安装包正在后台下载中，请稍候。")
+            } else if state.update_activity == UpdateActivity::Checking {
+                NextAction::ShowMessage("正在检查更新，请稍候。")
+            } else if let Some(info) = state.available_update.clone() {
+                NextAction::Prompt(info)
+            } else {
+                state.update_activity = UpdateActivity::Checking;
+                NextAction::StartCheck
+            }
+        });
+        match next {
+            Some(NextAction::ShowMessage(msg)) => show_info(hwnd, msg),
+            Some(NextAction::Prompt(info)) => prompt_update(hwnd, &info),
+            Some(NextAction::StartCheck) => spawn_update_check(hwnd, true),
+            None => {}
+        }
+    }
+
     fn open_with_notepad(path: &Path) {
         let op = wide("open");
         let file = wide("notepad.exe");
@@ -666,6 +1031,7 @@ mod imp {
                     show_error(hwnd, &format!("设置开机自启动失败：{err}"));
                 }
             }
+            CMD_CHECK_UPDATE => handle_check_update_command(hwnd),
             CMD_EXIT => request_exit(hwnd),
             _ => {}
         }
@@ -679,12 +1045,22 @@ mod imp {
     }
 
     fn show_menu(hwnd: HWND) {
-        let Some((headline_text, url, cfg_ok, auto)) = with_state(|s| {
+        let Some((headline_text, url, cfg_ok, auto, update_label, update_busy)) = with_state(|s| {
+            let update_label = match s.update_activity {
+                UpdateActivity::Checking => "正在检查更新...".to_string(),
+                UpdateActivity::Downloading => "正在下载更新...".to_string(),
+                UpdateActivity::Idle => match &s.available_update {
+                    Some(info) => format!("安装新版本 v{}...", info.version),
+                    None => "检查更新...".to_string(),
+                },
+            };
             (
                 headline(s).to_string(),
                 s.info.api_url.clone(),
                 s.info.config_error.is_none(),
                 autostart_enabled(),
+                update_label,
+                s.update_activity != UpdateActivity::Idle,
             )
         }) else {
             return;
@@ -717,6 +1093,12 @@ mod imp {
                 MF_STRING
             };
             menu_add(menu, auto_flags, CMD_TOGGLE_AUTOSTART, "开机自启动");
+            let update_flags = if update_busy {
+                MF_STRING | MF_DISABLED | MF_GRAYED
+            } else {
+                MF_STRING
+            };
+            menu_add(menu, update_flags, CMD_CHECK_UPDATE, &update_label);
             menu_add(menu, MF_SEPARATOR, 0, "");
             menu_add(menu, MF_STRING, CMD_EXIT, "退出");
 
@@ -747,6 +1129,7 @@ mod imp {
             state.shutting_down = true;
             unsafe {
                 KillTimer(hwnd, TIMER_RESTART);
+                KillTimer(hwnd, TIMER_UPDATE_CHECK);
             }
             stop_bridge(state);
             tray_remove(state);
@@ -821,11 +1204,30 @@ mod imp {
                     show_menu(hwnd);
                 } else if event == WM_LBUTTONDBLCLK {
                     show_status_dialog(hwnd);
+                } else if event == NIN_BALLOONUSERCLICK {
+                    let update = with_state(|s| s.available_update.clone()).flatten();
+                    if let Some(info) = update {
+                        prompt_update(hwnd, &info);
+                    }
                 }
                 0
             }
             WM_BRIDGE_EXIT => {
                 handle_bridge_exit(hwnd, wparam, lparam);
+                0
+            }
+            WM_UPDATE_CHECKED => {
+                if lparam != 0 {
+                    let boxed = unsafe { Box::from_raw(lparam as *mut CheckFinished) };
+                    handle_update_checked(hwnd, boxed);
+                }
+                0
+            }
+            WM_UPDATE_DOWNLOADED => {
+                if lparam != 0 {
+                    let boxed = unsafe { Box::from_raw(lparam as *mut Result<PathBuf, String>) };
+                    handle_update_downloaded(hwnd, *boxed);
+                }
                 0
             }
             WM_TIMER => {
@@ -838,6 +1240,13 @@ mod imp {
                             let _ = start_bridge(state, false);
                         }
                     });
+                    0
+                } else if wparam == TIMER_UPDATE_CHECK {
+                    unsafe {
+                        KillTimer(hwnd, TIMER_UPDATE_CHECK);
+                        SetTimer(hwnd, TIMER_UPDATE_CHECK, PERIODIC_UPDATE_CHECK_MS, None);
+                    }
+                    maybe_auto_check(hwnd);
                     0
                 } else {
                     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -959,6 +1368,8 @@ mod imp {
             generation: 0,
             auto_restarts: 0,
             shutting_down: false,
+            update_activity: UpdateActivity::Idle,
+            available_update: None,
         };
         STATE.with(|cell| {
             *cell.borrow_mut() = Some(state);
@@ -966,6 +1377,14 @@ mod imp {
         with_state(|state| {
             tray_add(state);
             let _ = start_bridge(state, true);
+            unsafe {
+                SetTimer(
+                    state.hwnd,
+                    TIMER_UPDATE_CHECK,
+                    INITIAL_UPDATE_CHECK_MS,
+                    None,
+                );
+            }
         });
 
         let mut msg: MSG = unsafe { zeroed() };
