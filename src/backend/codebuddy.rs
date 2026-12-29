@@ -259,6 +259,9 @@ struct SuspendedTurn {
     rpc_id: u64,
     rpc: RpcStream,
     tool_call_ids: Vec<String>,
+    /// Message history a genuine continuation places right before its trailing
+    /// tool results (`all_turns` at prompt start plus the tool-calling assistant turn).
+    expected_before: Vec<ChatTurn>,
     last_used: Instant,
     cleanup: TurnGuard,
 }
@@ -299,53 +302,58 @@ impl Inner {
         drop(removed);
     }
 
-    fn take_suspended(&self, tool_call_ids: &[String]) -> Result<SuspendedTurn, BridgeError> {
+    /// Atomically remove and return the suspended turn only when `req` is a true
+    /// continuation of it: pure trailing tool results with exact tool call IDs,
+    /// matching model/tooling affinity and unchanged history before the results.
+    /// Returns `None` without mutating state when the request is instead new or
+    /// rewritten context (e.g. post-compaction replay, fork or retry).
+    fn find_and_take_suspended(&self, req: &ChatRequest) -> Option<SuspendedTurn> {
+        if req.tool_results.is_empty() {
+            return None;
+        }
+        let tool_call_ids: Vec<String> = req
+            .tool_results
+            .iter()
+            .map(|result| result.tool_call_id.clone())
+            .collect();
         let mut store = self.suspended.lock().unwrap_or_else(|e| e.into_inner());
         let mut turn_id: Option<String> = None;
-        for call_id in tool_call_ids {
-            let Some(found) = store.by_tool_call.get(call_id) else {
-                return Err(BridgeError::InvalidRequest(format!(
-                    "no pending tool call `{call_id}`"
-                )));
-            };
+        for call_id in &tool_call_ids {
+            let found = store.by_tool_call.get(call_id.as_str())?;
             match &turn_id {
-                Some(existing) if existing != found => {
-                    return Err(BridgeError::InvalidRequest(
-                        "tool results belong to different pending turns".to_string(),
-                    ));
-                }
+                Some(existing) if existing != found => return None,
                 None => turn_id = Some(found.clone()),
                 _ => {}
             }
         }
-        let Some(turn_id) = turn_id else {
-            return Err(BridgeError::InvalidRequest(
-                "missing tool results".to_string(),
-            ));
-        };
-        let provided: HashSet<&str> = tool_call_ids.iter().map(String::as_str).collect();
+        let turn_id = turn_id?;
         {
-            let Some(turn) = store.turns.get(&turn_id) else {
-                return Err(BridgeError::InvalidRequest(
-                    "pending tool turn disappeared".to_string(),
-                ));
-            };
-            for call_id in &turn.tool_call_ids {
-                if !provided.contains(call_id.as_str()) {
-                    return Err(BridgeError::InvalidRequest(format!(
-                        "missing tool result for `{call_id}`"
-                    )));
-                }
+            let turn = store.turns.get(&turn_id)?;
+            if turn.tool_call_ids.len() != tool_call_ids.len()
+                || turn.entry.model != req.model
+                || turn.entry.tools_fingerprint != req.tools_fingerprint
+                || turn.entry.client_key != req.client_key
+            {
+                return None;
+            }
+            let provided: HashSet<&str> = tool_call_ids.iter().map(String::as_str).collect();
+            if turn
+                .tool_call_ids
+                .iter()
+                .any(|call_id| !provided.contains(call_id.as_str()))
+            {
+                return None;
+            }
+            if !history_matches(&turn.expected_before, &req.messages_before) {
+                return None;
             }
         }
-        let turn = store.turns.remove(&turn_id).ok_or_else(|| {
-            BridgeError::InvalidRequest("pending tool turn disappeared".to_string())
-        })?;
+        let turn = store.turns.remove(&turn_id)?;
         turn.entry.suspended.store(false, Ordering::SeqCst);
         for call_id in &turn.tool_call_ids {
             store.by_tool_call.remove(call_id);
         }
-        Ok(turn)
+        Some(turn)
     }
 
     fn prune_suspended(&self) {
@@ -433,18 +441,21 @@ fn spawn_suspended_reaper(weak: Weak<Inner>) {
 
 impl CodeBuddyBackend {
     async fn prepare(&self, req: &ChatRequest) -> Result<Prepared, BridgeError> {
+        // Reusing a pooled session only sends `last_user`; requests carrying
+        // unresumed tool results must take the fresh path so tool results are rendered.
         for _ in 0..2 {
-            if let Some(entry) = self
-                .inner
-                .pool
-                .find(
-                    &req.model,
-                    &req.system_text,
-                    &req.client_key,
-                    &req.tools_fingerprint,
-                    &req.messages_before,
-                )
-                .await
+            if req.tool_results.is_empty()
+                && let Some(entry) = self
+                    .inner
+                    .pool
+                    .find(
+                        &req.model,
+                        &req.system_text,
+                        &req.client_key,
+                        &req.tools_fingerprint,
+                        &req.messages_before,
+                    )
+                    .await
             {
                 let guard = entry.turn_lock.clone().lock_owned().await;
                 let still_matches = {
@@ -577,10 +588,10 @@ impl CodeBuddyBackend {
         req: ChatRequest,
         out: mpsc::Sender<Result<AgentEvent, BridgeError>>,
     ) -> Result<(), BridgeError> {
-        if req.tool_results.is_empty() {
-            self.start_turn(req, out).await
+        if let Some(turn) = self.inner.find_and_take_suspended(&req) {
+            self.resume_turn(req, turn, out).await
         } else {
-            self.resume_turn(req, out).await
+            self.start_turn(req, out).await
         }
     }
 
@@ -632,41 +643,31 @@ impl CodeBuddyBackend {
     async fn resume_turn(
         &self,
         req: ChatRequest,
+        turn: SuspendedTurn,
         out: mpsc::Sender<Result<AgentEvent, BridgeError>>,
     ) -> Result<(), BridgeError> {
-        let ids: Vec<String> = req
-            .tool_results
-            .iter()
-            .map(|result| result.tool_call_id.clone())
-            .collect();
-        let turn = self.inner.take_suspended(&ids)?;
         let SuspendedTurn {
             entry,
             _turn_lock: turn_lock,
             rpc_id,
             rpc,
             tool_call_ids,
+            expected_before: _,
             last_used: _,
             cleanup,
         } = turn;
-        let mid_turn_user = req
-            .mid_turn_user
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty());
         let last_result = req.tool_results.len().saturating_sub(1);
         let mut all_resolved = true;
         for (index, result) in req.tool_results.iter().enumerate() {
             let is_last = index == last_result;
-            let text = match mid_turn_user {
-                Some(user) if is_last => attach_mid_turn_user(&result.text, user),
-                _ => result.text.clone(),
-            };
             let mut images = result.images.clone();
             if is_last {
                 images.extend(req.images.iter().cloned());
             }
-            let output = ToolCallOutput { text, images };
+            let output = ToolCallOutput {
+                text: result.text.clone(),
+                images,
+            };
             if !self
                 .inner
                 .tools
@@ -778,12 +779,20 @@ impl CodeBuddyBackend {
                         calls.iter().map(|call| call.tool_call_id.clone()).collect();
                     let usage = std::mem::take(&mut usage_acc).finish();
                     let turn_id = uuid::Uuid::new_v4().simple().to_string();
+                    let mut expected_before = req.all_turns.clone();
+                    expected_before.push(ChatTurn {
+                        role: "assistant".to_string(),
+                        text: text.clone(),
+                        tool_calls: tool_calls.clone(),
+                        tool_call_id: None,
+                    });
                     let suspended = SuspendedTurn {
                         entry: entry.clone(),
                         _turn_lock: turn_lock,
                         rpc_id,
                         rpc,
                         tool_call_ids: call_ids.clone(),
+                        expected_before,
                         last_used: Instant::now(),
                         cleanup,
                     };
@@ -1032,15 +1041,6 @@ async fn send_event(
         .map_err(|_| BridgeError::Protocol("client disconnected".to_string()))
 }
 
-const MID_TURN_USER_MARKER: &str = "[User message sent while the tool was running]";
-
-fn attach_mid_turn_user(tool_text: &str, user_text: &str) -> String {
-    if tool_text.is_empty() {
-        return format!("{MID_TURN_USER_MARKER}\n{user_text}");
-    }
-    format!("{tool_text}\n\n{MID_TURN_USER_MARKER}\n{user_text}")
-}
-
 fn encode_tool_arguments(arguments: &Value) -> String {
     if arguments.is_null() {
         "{}".to_string()
@@ -1177,12 +1177,21 @@ fn build_continuation_blocks(req: &ChatRequest) -> Vec<Value> {
 }
 
 fn build_fresh_blocks(req: &ChatRequest, embed_system_prompt: bool) -> Vec<Value> {
-    let text = render_fresh_prompt(
-        embed_system_prompt,
-        &req.system_text,
-        &req.messages_before,
-        &req.last_user,
-    );
+    let mut history = req.messages_before.clone();
+    for result in &req.tool_results {
+        history.push(ChatTurn {
+            role: "tool".to_string(),
+            text: result.text.clone(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(result.tool_call_id.clone()),
+        });
+    }
+    let last_user = if req.tool_results.is_empty() {
+        Some(&req.last_user)
+    } else {
+        None
+    };
+    let text = render_fresh_prompt(embed_system_prompt, &req.system_text, &history, last_user);
     let mut blocks = vec![json!({ "type": "text", "text": text })];
     for image in &req.images {
         blocks.push(json!({
@@ -1191,27 +1200,42 @@ fn build_fresh_blocks(req: &ChatRequest, embed_system_prompt: bool) -> Vec<Value
             "mimeType": image.mime_type
         }));
     }
+    for result in &req.tool_results {
+        for image in &result.images {
+            blocks.push(json!({
+                "type": "image",
+                "data": image.data,
+                "mimeType": image.mime_type
+            }));
+        }
+    }
     blocks
 }
 
-/// Render a fresh CodeBuddy prompt from system text, history and the last user message.
+/// Render a fresh CodeBuddy prompt from system text, history and an optional
+/// current user message. `None` continues right after trailing tool results.
 pub fn render_fresh_prompt(
     embed_system: bool,
     system_text: &str,
     history: &[ChatTurn],
-    last_user: &ChatTurn,
+    last_user: Option<&ChatTurn>,
 ) -> String {
     if history.is_empty() {
-        if !embed_system || system_text.is_empty() {
-            return last_user.text.clone();
+        if let Some(user) = last_user {
+            if !embed_system || system_text.is_empty() {
+                return user.text.clone();
+            }
+            return format!(
+                "[System Instructions]\n{system_text}\n\n[User Message]\n{}",
+                user.text
+            );
         }
-        return format!(
-            "[System Instructions]\n{system_text}\n\n[User Message]\n{}",
-            last_user.text
-        );
     }
-    let mut out =
-        String::from("Continue the conversation below. Reply only to the last user message.\n\n");
+    let mut out = if last_user.is_some() {
+        String::from("Continue the conversation below. Reply only to the last user message.\n\n")
+    } else {
+        String::from("Continue the conversation below from the latest tool results.\n\n")
+    };
     if embed_system && !system_text.is_empty() {
         out.push_str("[System Instructions]\n");
         out.push_str(system_text);
@@ -1247,8 +1271,17 @@ pub fn render_fresh_prompt(
         }
         out.push_str("\n\n");
     }
-    out.push_str("[Current User Message]\n");
-    out.push_str(&last_user.text);
+    match last_user {
+        Some(user) => {
+            out.push_str("[Current User Message]\n");
+            out.push_str(&user.text);
+        }
+        None => {
+            out.push_str(
+                "[Current Instruction]\nContinue the task based on the tool results above.",
+            );
+        }
+    }
     out
 }
 
@@ -1329,15 +1362,15 @@ mod tests {
     #[test]
     fn fresh_prompt_first_turn() {
         assert_eq!(
-            render_fresh_prompt(true, "", &[], &turn("user", "hi")),
+            render_fresh_prompt(true, "", &[], Some(&turn("user", "hi"))),
             "hi"
         );
         assert_eq!(
-            render_fresh_prompt(true, "be brief", &[], &turn("user", "hi")),
+            render_fresh_prompt(true, "be brief", &[], Some(&turn("user", "hi"))),
             "[System Instructions]\nbe brief\n\n[User Message]\nhi"
         );
         assert_eq!(
-            render_fresh_prompt(false, "be brief", &[], &turn("user", "hi")),
+            render_fresh_prompt(false, "be brief", &[], Some(&turn("user", "hi"))),
             "hi"
         );
     }
@@ -1345,14 +1378,25 @@ mod tests {
     #[test]
     fn fresh_prompt_with_history() {
         let history = vec![turn("user", "hi"), turn("assistant", "hello")];
-        let prompt = render_fresh_prompt(true, "be brief", &history, &turn("user", "next"));
+        let prompt = render_fresh_prompt(true, "be brief", &history, Some(&turn("user", "next")));
         assert!(prompt.contains("[System Instructions]\nbe brief"));
         assert!(prompt.contains("User: hi\n\nAssistant: hello\n\n"));
         assert!(prompt.contains("[Current User Message]\nnext"));
 
-        let routed = render_fresh_prompt(false, "be brief", &history, &turn("user", "next"));
+        let routed = render_fresh_prompt(false, "be brief", &history, Some(&turn("user", "next")));
         assert!(!routed.contains("[System Instructions]"));
         assert!(routed.contains("User: hi\n\nAssistant: hello\n\n"));
+    }
+
+    #[test]
+    fn fresh_prompt_ends_with_tool_results() {
+        let mut tool = turn("tool", "FILE_BODY");
+        tool.tool_call_id = Some("call_1".to_string());
+        let history = vec![turn("user", "read a.txt"), tool];
+        let prompt = render_fresh_prompt(false, "", &history, None);
+        assert!(prompt.contains("Tool: [call_1] FILE_BODY"));
+        assert!(prompt.contains("Continue the task based on the tool results above."));
+        assert!(!prompt.contains("[Current User Message]"));
     }
 
     #[test]

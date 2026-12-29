@@ -215,11 +215,10 @@ pub struct ChatRequest {
     pub tools: Vec<ToolDefinition>,
     /// Stable fingerprint of `tools` for session pool matching.
     pub tools_fingerprint: String,
-    /// Trailing `tool` results continuing a suspended tool turn.
+    /// Trailing `tool` results when the message list ends with `tool` messages.
+    /// They only resume a suspended turn if they match its pending tool calls
+    /// and expected history; otherwise they are replayed as history in a fresh turn.
     pub tool_results: Vec<ToolResult>,
-    /// Text of a user message queued right after trailing tool results while
-    /// the tools were still running; delivered as part of the resumed turn.
-    pub mid_turn_user: Option<String>,
 }
 
 /// Token usage in OpenAI format.
@@ -565,61 +564,32 @@ pub fn normalize_request(
         ));
     }
 
-    // Trailing tool results either end the message list or sit right before a
-    // trailing run of user messages queued while the tools were running.
-    let (tool_end, user_start) = if last_role == "tool" {
-        (len, len)
-    } else {
-        let mut user_start = len;
-        while user_start > 0 && all_turns[user_start - 1].role == "user" {
-            user_start -= 1;
-        }
-        if user_start > 0 && all_turns[user_start - 1].role == "tool" {
-            (user_start, user_start)
-        } else {
-            (0, user_start)
-        }
-    };
-    let mut tool_start = tool_end;
-    while tool_start > 0 && all_turns[tool_start - 1].role == "tool" {
-        tool_start -= 1;
-    }
+    // Only a message list ending in pure `tool` messages carries callback tool
+    // results. A trailing `user` message keeps its own semantics and runs through
+    // start_turn with the full preceding history (including tool turns).
     let mut tool_results = Vec::new();
-    for index in tool_start..tool_end {
-        let turn = &all_turns[index];
-        let Some(tool_call_id) = turn.tool_call_id.clone() else {
-            return Err(BridgeError::InvalidRequest(
-                "tool message must include tool_call_id".to_string(),
-            ));
-        };
-        tool_results.push(ToolResult {
-            tool_call_id,
-            text: turn.text.clone(),
-            images: parsed_turns[index].1.clone(),
-        });
+    let mut tool_start = len;
+    if last_role == "tool" {
+        while tool_start > 0 && all_turns[tool_start - 1].role == "tool" {
+            tool_start -= 1;
+        }
+        for index in tool_start..len {
+            let turn = &all_turns[index];
+            let Some(tool_call_id) = turn.tool_call_id.clone() else {
+                return Err(BridgeError::InvalidRequest(
+                    "tool message must include tool_call_id".to_string(),
+                ));
+            };
+            tool_results.push(ToolResult {
+                tool_call_id,
+                text: turn.text.clone(),
+                images: parsed_turns[index].1.clone(),
+            });
+        }
     }
-    let mid_turn_user = if last_role == "user" && !tool_results.is_empty() {
-        let text = all_turns[user_start..]
-            .iter()
-            .map(|turn| turn.text.as_str())
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        (!text.is_empty()).then_some(text)
-    } else {
-        None
-    };
 
     let (messages_before, images) = if last_role == "user" {
-        if !tool_results.is_empty() {
-            let mut images: Vec<ImagePart> = Vec::new();
-            for (_, turn_images) in &parsed_turns[user_start..] {
-                images.extend(turn_images.iter().cloned());
-            }
-            (all_turns[..tool_start].to_vec(), images)
-        } else {
-            (all_turns[..len - 1].to_vec(), last_images)
-        }
+        (all_turns[..len - 1].to_vec(), last_images)
     } else {
         (all_turns[..tool_start].to_vec(), Vec::new())
     };
@@ -655,7 +625,6 @@ pub fn normalize_request(
         tools,
         tools_fingerprint,
         tool_results,
-        mid_turn_user,
     })
 }
 
@@ -1013,16 +982,10 @@ mod tests {
             extra: Map::new(),
         };
         let out = normalize_request(req, "hy4.1-flash").unwrap();
-        assert_eq!(
-            out.tool_results,
-            vec![ToolResult {
-                tool_call_id: "call_1".to_string(),
-                text: "FILE_BODY".to_string(),
-                images: Vec::new(),
-            }]
-        );
-        assert_eq!(out.mid_turn_user.as_deref(), Some("also check b.txt"));
-        assert_eq!(out.messages_before.len(), 2);
+        assert!(out.tool_results.is_empty());
+        assert_eq!(out.messages_before.len(), 3);
+        assert_eq!(out.messages_before[2].role, "tool");
+        assert_eq!(out.last_user.text, "also check b.txt");
         assert_eq!(out.all_turns.len(), 4);
     }
 

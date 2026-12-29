@@ -762,7 +762,7 @@ async fn stream_tool_call_round_trip() {
 }
 
 #[tokio::test]
-async fn resumes_tool_turn_with_mid_turn_user_message() {
+async fn starts_fresh_turn_for_user_message_after_tool_results() {
     let (mock, mock_url) = spawn_mock().await;
     let bridge = spawn_bridge(&mock_url).await;
     let http = reqwest::Client::new();
@@ -812,15 +812,22 @@ async fn resumes_tool_turn_with_mid_turn_user_message() {
         .unwrap();
     assert_eq!(second.status(), 200);
     let second_text = second.text().await.unwrap();
-    assert!(second_text.contains("FILE_CONTENT"));
-    assert!(second_text.contains("then list files"));
     assert!(second_text.contains("\"finish_reason\":\"stop\""));
-    assert_eq!(mock.session_news.load(Ordering::SeqCst), 1);
-    assert_eq!(mock.prompts.load(Ordering::SeqCst), 1);
+
+    // The user message stays a real user prompt on a fresh session, and the
+    // previous suspended tool turn is cancelled to free the serve prompt slot.
+    assert_eq!(mock.session_news.load(Ordering::SeqCst), 2);
+    assert_eq!(mock.prompts.load(Ordering::SeqCst), 2);
+    let fresh_prompt = mock.last_prompt_text.lock().unwrap().clone();
+    assert!(fresh_prompt.contains("Tool:"));
+    assert!(fresh_prompt.contains("FILE_CONTENT"));
+    assert!(fresh_prompt.contains("[Current User Message]\nthen list files"));
+    assert!(!fresh_prompt.contains("[User message sent while the tool was running]"));
+    assert!(mock.last_mcp_result.lock().unwrap().is_none());
 }
 
 #[tokio::test]
-async fn forwards_tool_result_and_interjection_images_to_mcp() {
+async fn forwards_tool_result_images_to_mcp() {
     let (mock, mock_url) = spawn_mock().await;
     let bridge = spawn_bridge(&mock_url).await;
     let http = reqwest::Client::new();
@@ -857,7 +864,7 @@ async fn forwards_tool_result_and_interjection_images_to_mcp() {
                         "type": "function",
                         "function": {
                             "name": "Read",
-                            "arguments": "{\"file_path\":\"a.png\"}"
+                            "arguments": "{\"file_path\":\"a.txt\"}"
                         }
                     }]
                 },
@@ -871,16 +878,6 @@ async fn forwards_tool_result_and_interjection_images_to_mcp() {
                             "image_url": { "url": "data:image/png;base64,QUJD" }
                         }
                     ]
-                },
-                {
-                    "role": "user",
-                    "content": [
-                        { "type": "text", "text": "then check b.png" },
-                        {
-                            "type": "image_url",
-                            "image_url": { "url": "data:image/png;base64,QkNE" }
-                        }
-                    ]
                 }
             ]
         }))
@@ -890,7 +887,6 @@ async fn forwards_tool_result_and_interjection_images_to_mcp() {
     assert_eq!(second.status(), 200);
     let second_text = second.text().await.unwrap();
     assert!(second_text.contains("screenshot"));
-    assert!(second_text.contains("then check b.png"));
     assert!(second_text.contains("\"finish_reason\":\"stop\""));
 
     let mcp_result = mock
@@ -906,18 +902,153 @@ async fn forwards_tool_result_and_interjection_images_to_mcp() {
         .expect("text block");
     let text = text_block["text"].as_str().unwrap();
     assert!(text.contains("screenshot"));
-    assert!(text.contains("then check b.png"));
     let images: Vec<&Value> = content
         .iter()
         .filter(|block| block["type"] == "image")
         .collect();
-    assert_eq!(images.len(), 2);
+    assert_eq!(images.len(), 1);
     assert_eq!(images[0]["mimeType"], "image/png");
     assert_eq!(images[0]["data"], "QUJD");
-    assert_eq!(images[1]["mimeType"], "image/png");
-    assert_eq!(images[1]["data"], "QkNE");
     assert_eq!(mock.session_news.load(Ordering::SeqCst), 1);
     assert_eq!(mock.prompts.load(Ordering::SeqCst), 1);
+}
+
+fn assistant_read_call(id: &str) -> Value {
+    json!({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{
+            "id": id,
+            "type": "function",
+            "function": { "name": "Read", "arguments": "{\"file_path\":\"a.txt\"}" }
+        }]
+    })
+}
+
+#[tokio::test]
+async fn compaction_fork_and_preserved_tool_result_do_not_break() {
+    let (mock, mock_url) = spawn_mock().await;
+    let bridge = spawn_bridge(&mock_url).await;
+    let http = reqwest::Client::new();
+    let tools = read_tools();
+
+    // 1. Normal tool call suspends the upstream prompt on an MCP call.
+    let first = http
+        .post(format!("{bridge}/v1/chat/completions"))
+        .json(&json!({
+            "model": "hy4.1-flash",
+            "stream": true,
+            "tools": &tools,
+            "messages": [{ "role": "user", "content": "read a.txt" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    let call_id = streamed_tool_call_id(&first.text().await.unwrap());
+
+    // 2. Compaction fork request: full history ending in tool results plus an
+    // internal compaction instruction user message. It must NOT resume the
+    // suspended tool turn or deliver the instruction as tool output.
+    let compact_instruction = "CRITICAL: Respond with TEXT ONLY. This message is an internal compaction instruction, not user-authored conversation content. Create a detailed summary.";
+    let fork_resp = http
+        .post(format!("{bridge}/v1/chat/completions"))
+        .json(&json!({
+            "model": "hy4.1-flash",
+            "stream": true,
+            "tools": &tools,
+            "messages": [
+                { "role": "user", "content": "read a.txt" },
+                assistant_read_call(&call_id),
+                { "role": "tool", "tool_call_id": call_id, "content": "FILE_CONTENT" },
+                { "role": "user", "content": compact_instruction }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fork_resp.status(), 200);
+    let fork_text = fork_resp.text().await.unwrap();
+    assert!(fork_text.contains("\"finish_reason\":\"stop\""));
+    assert!(mock.last_mcp_result.lock().unwrap().is_none());
+    let fork_prompt = mock.last_prompt_text.lock().unwrap().clone();
+    assert!(fork_prompt.contains("FILE_CONTENT"));
+    assert!(fork_prompt.contains(compact_instruction));
+    assert!(!fork_prompt.contains("[User message sent while the tool was running]"));
+
+    // 3. Post-compaction main request with preserved segment ending in the old
+    // tool result. Previously failed with 400 `no pending tool call`.
+    let summary = "This session is being continued from a previous conversation. Summary: SUMMARY_MARKER continue trading task.";
+    let cont_resp = http
+        .post(format!("{bridge}/v1/chat/completions"))
+        .json(&json!({
+            "model": "hy4.1-flash",
+            "stream": true,
+            "tools": &tools,
+            "messages": [
+                { "role": "user", "content": summary },
+                assistant_read_call(&call_id),
+                { "role": "tool", "tool_call_id": call_id, "content": "FILE_CONTENT" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cont_resp.status(), 200);
+    let cont_text = cont_resp.text().await.unwrap();
+    assert!(cont_text.contains("\"finish_reason\":\"stop\""));
+    assert!(cont_text.contains("\"content\":\"你\""));
+    let cont_prompt = mock.last_prompt_text.lock().unwrap().clone();
+    assert!(cont_prompt.contains("Tool:"));
+    assert!(cont_prompt.contains("FILE_CONTENT"));
+    assert!(cont_prompt.contains("[Current Instruction]"));
+    assert_eq!(cont_prompt.matches("SUMMARY_MARKER").count(), 1);
+}
+
+#[tokio::test]
+async fn rewritten_history_with_pending_tool_id_starts_fresh() {
+    let (mock, mock_url) = spawn_mock().await;
+    let bridge = spawn_bridge(&mock_url).await;
+    let http = reqwest::Client::new();
+    let tools = read_tools();
+
+    let first = http
+        .post(format!("{bridge}/v1/chat/completions"))
+        .json(&json!({
+            "model": "hy4.1-flash",
+            "stream": true,
+            "tools": &tools,
+            "messages": [{ "role": "user", "content": "read a.txt" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    let call_id = streamed_tool_call_id(&first.text().await.unwrap());
+
+    // The tool_call_id is still pending in bridge memory, but the client rewrote
+    // the preceding history (e.g. compaction). Must not resume the old context.
+    let resp = http
+        .post(format!("{bridge}/v1/chat/completions"))
+        .json(&json!({
+            "model": "hy4.1-flash",
+            "stream": true,
+            "tools": &tools,
+            "messages": [
+                { "role": "user", "content": "SUMMARY_ONLY" },
+                assistant_read_call(&call_id),
+                { "role": "tool", "tool_call_id": call_id, "content": "FILE_CONTENT" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("\"finish_reason\":\"stop\""));
+    assert!(mock.last_mcp_result.lock().unwrap().is_none());
+    assert_eq!(mock.session_news.load(Ordering::SeqCst), 2);
+    assert_eq!(mock.prompts.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
