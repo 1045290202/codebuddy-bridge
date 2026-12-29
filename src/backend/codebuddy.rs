@@ -1,6 +1,7 @@
 //! CodeBuddy CLI backend built on ACP-over-HTTP sessions.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -48,6 +49,17 @@ struct Inner {
     cfg: CodeBuddyBackendConfig,
     tools: Arc<ToolBridge>,
     suspended: StdMutex<SuspendedStore>,
+    /// Stable MCP token for this serve instance. Every session on the same
+    /// serve shares it, because CodeBuddy keeps a single process-wide dynamic
+    /// MCP server slot keyed by server name and replaces it when a session
+    /// registers a different URL.
+    mcp_token: String,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.tools.unregister_catalog(&self.mcp_token);
+    }
 }
 
 impl CodeBuddyBackend {
@@ -64,6 +76,7 @@ impl CodeBuddyBackend {
             cfg,
             tools,
             suspended: StdMutex::new(SuspendedStore::default()),
+            mcp_token: format!("serve-{}", uuid::Uuid::new_v4().simple()),
         });
         spawn_suspended_reaper(Arc::downgrade(&inner));
         Self { inner }
@@ -77,18 +90,10 @@ struct SessionEntry {
     client_key: String,
     tools_fingerprint: String,
     mcp_token: Option<String>,
-    tool_bridge: Arc<ToolBridge>,
     history: RwLock<Vec<ChatTurn>>,
     turn_lock: Arc<tokio::sync::Mutex<()>>,
+    suspended: AtomicBool,
     last_used: StdMutex<Instant>,
-}
-
-impl Drop for SessionEntry {
-    fn drop(&mut self) {
-        if let Some(token) = &self.mcp_token {
-            self.tool_bridge.unregister_catalog(token);
-        }
-    }
 }
 
 struct SessionPool {
@@ -131,29 +136,40 @@ impl SessionPool {
                         && entry.system_text == system_text
                         && entry.client_key == client_key
                         && entry.tools_fingerprint == tools_fingerprint
+                        && !entry.suspended.load(Ordering::SeqCst)
                 })
                 .cloned()
                 .collect()
         };
-        let mut best: Option<Arc<SessionEntry>> = None;
+        let mut best: Option<(bool, Instant, Arc<SessionEntry>)> = None;
         for entry in candidates {
-            let matches = entry.history.read().await.as_slice() == history;
-            if !matches {
+            let history_guard = entry.history.read().await;
+            let exact = history_guard.as_slice() == history;
+            let compatible = exact || history_matches(&history_guard, history);
+            drop(history_guard);
+            if !compatible {
                 continue;
             }
-            let newer = match &best {
-                Some(prev) => {
-                    let entry_time = *entry.last_used.lock().unwrap_or_else(|e| e.into_inner());
-                    let prev_time = *prev.last_used.lock().unwrap_or_else(|e| e.into_inner());
-                    entry_time > prev_time
-                }
+            let last_used = *entry.last_used.lock().unwrap_or_else(|e| e.into_inner());
+            let better = match &best {
                 None => true,
+                Some((prev_exact, prev_time, _)) => {
+                    (exact && !*prev_exact) || (exact == *prev_exact && last_used > *prev_time)
+                }
             };
-            if newer {
-                best = Some(entry);
+            if better {
+                best = Some((exact, last_used, entry));
             }
         }
-        best
+        best.map(|(exact, _, entry)| {
+            if !exact {
+                tracing::debug!(
+                    session_id = %entry.session_id,
+                    "reusing session with drifted history (tolerant match)"
+                );
+            }
+            entry
+        })
     }
 
     fn insert(&self, entry: Arc<SessionEntry>) {
@@ -258,6 +274,7 @@ struct TurnState {
 
 impl Inner {
     fn insert_suspended(&self, turn_id: &str, turn: SuspendedTurn, call_ids: &[String]) {
+        turn.entry.suspended.store(true, Ordering::SeqCst);
         let mut store = self.suspended.lock().unwrap_or_else(|e| e.into_inner());
         for call_id in call_ids {
             store
@@ -272,6 +289,7 @@ impl Inner {
             let mut store = self.suspended.lock().unwrap_or_else(|e| e.into_inner());
             let removed = store.turns.remove(turn_id);
             if let Some(turn) = &removed {
+                turn.entry.suspended.store(false, Ordering::SeqCst);
                 for call_id in &turn.tool_call_ids {
                     store.by_tool_call.remove(call_id);
                 }
@@ -323,6 +341,7 @@ impl Inner {
         let turn = store.turns.remove(&turn_id).ok_or_else(|| {
             BridgeError::InvalidRequest("pending tool turn disappeared".to_string())
         })?;
+        turn.entry.suspended.store(false, Ordering::SeqCst);
         for call_id in &turn.tool_call_ids {
             store.by_tool_call.remove(call_id);
         }
@@ -343,6 +362,7 @@ impl Inner {
             let mut removed = Vec::new();
             for id in ids {
                 if let Some(turn) = store.turns.remove(&id) {
+                    turn.entry.suspended.store(false, Ordering::SeqCst);
                     for call_id in &turn.tool_call_ids {
                         store.by_tool_call.remove(call_id);
                     }
@@ -360,6 +380,37 @@ impl Inner {
             self.tools.cancel_pending(&turn.tool_call_ids);
             drop(turn);
         }
+    }
+
+    /// Drop every suspended tool turn on this backend and cancel their
+    /// sessions. CodeBuddy serve runs one prompt at a time per process and
+    /// can leave a parked prompt queue stuck after an abnormal prompt exit, so
+    /// abandoned suspended turns are cancelled before starting a fresh one.
+    async fn cancel_suspended_turns(&self, reason: &'static str) -> usize {
+        let removed: Vec<SuspendedTurn> = {
+            let mut store = self.suspended.lock().unwrap_or_else(|e| e.into_inner());
+            store.by_tool_call.clear();
+            store.turns.drain().map(|(_, turn)| turn).collect()
+        };
+        let count = removed.len();
+        if count == 0 {
+            return 0;
+        }
+        for turn in &removed {
+            turn.entry.suspended.store(false, Ordering::SeqCst);
+            self.tools.cancel_pending(&turn.tool_call_ids);
+        }
+        for turn in &removed {
+            let params = json!({ "sessionId": turn.entry.session_id });
+            let _ = timeout(
+                Duration::from_secs(5),
+                self.client.notify("session/cancel", params),
+            )
+            .await;
+        }
+        tracing::info!(turns = count, reason, "cancelled suspended tool turns");
+        drop(removed);
+        count
     }
 }
 
@@ -396,8 +447,11 @@ impl CodeBuddyBackend {
                 .await
             {
                 let guard = entry.turn_lock.clone().lock_owned().await;
-                let still_matches =
-                    entry.history.read().await.as_slice() == req.messages_before.as_slice();
+                let still_matches = {
+                    let history = entry.history.read().await;
+                    history.as_slice() == req.messages_before.as_slice()
+                        || history_matches(&history, &req.messages_before)
+                };
                 if still_matches {
                     return Ok(Prepared {
                         entry,
@@ -409,6 +463,7 @@ impl CodeBuddyBackend {
             }
         }
 
+        self.inner.cancel_suspended_turns("new session").await;
         let entry = self.create_session(req).await?;
         let guard = entry.turn_lock.clone().lock_owned().await;
         self.inner.pool.insert(entry.clone());
@@ -430,7 +485,7 @@ impl CodeBuddyBackend {
                     "mcp_base_url is required to expose tools".to_string(),
                 ));
             }
-            let token = uuid::Uuid::new_v4().simple().to_string();
+            let token = self.inner.mcp_token.clone();
             self.inner.tools.register_catalog(&token, req.tools.clone());
             mcp_servers.push(json!({
                 "type": "http",
@@ -500,19 +555,13 @@ impl CodeBuddyBackend {
                 client_key: req.client_key.clone(),
                 tools_fingerprint: req.tools_fingerprint.clone(),
                 mcp_token: mcp_token.clone(),
-                tool_bridge: self.inner.tools.clone(),
                 history: RwLock::new(req.messages_before.clone()),
                 turn_lock: Arc::new(tokio::sync::Mutex::new(())),
+                suspended: AtomicBool::new(false),
                 last_used: StdMutex::new(Instant::now()),
             }))
         }
         .await;
-
-        if outcome.is_err() {
-            if let Some(token) = &mcp_token {
-                self.inner.tools.unregister_catalog(token);
-            }
-        }
         outcome
     }
 }
@@ -540,7 +589,8 @@ impl CodeBuddyBackend {
         req: ChatRequest,
         out: mpsc::Sender<Result<AgentEvent, BridgeError>>,
     ) -> Result<(), BridgeError> {
-        let prepared = self.prepare(&req).await?;
+        let idle = self.inner.cfg.idle_timeout;
+        let prepared = within_idle(idle, "session preparation", self.prepare(&req)).await?;
         let Prepared {
             entry,
             guard,
@@ -555,14 +605,15 @@ impl CodeBuddyBackend {
             "starting prompt"
         );
         let cleanup = TurnGuard::new(self.inner.clone(), session_id.clone());
-        let (rpc_id, rpc) = self
-            .inner
-            .client
-            .rpc_stream(
+        let (rpc_id, rpc) = within_idle(
+            idle,
+            "upstream prompt acceptance",
+            self.inner.client.rpc_stream(
                 "session/prompt",
                 json!({ "sessionId": session_id, "prompt": prompt_blocks }),
-            )
-            .await?;
+            ),
+        )
+        .await?;
         send_event(&out, AgentEvent::Started).await?;
         self.drive_turn(
             &req,
@@ -767,6 +818,10 @@ impl CodeBuddyBackend {
                 break;
             };
 
+            if let Some(guard) = tool_guard.as_ref() {
+                guard.focus();
+            }
+
             if let Some(method) = msg.get("method").and_then(Value::as_str) {
                 if method == "session/update" {
                     if let Some(update) = msg.pointer("/params/update") {
@@ -949,6 +1004,20 @@ fn map_timeout<T>(
         Ok(inner) => inner,
         Err(_) => Err(BridgeError::Timeout(format!(
             "no upstream event for {}s",
+            idle.as_secs()
+        ))),
+    }
+}
+
+async fn within_idle<T>(
+    idle: Duration,
+    what: &'static str,
+    future: impl std::future::Future<Output = Result<T, BridgeError>>,
+) -> Result<T, BridgeError> {
+    match timeout(idle, future).await {
+        Ok(result) => result,
+        Err(_) => Err(BridgeError::Timeout(format!(
+            "{what} timed out after {}s",
             idle.as_secs()
         ))),
     }
@@ -1183,6 +1252,67 @@ pub fn render_fresh_prompt(
     out
 }
 
+/// Compare stored session history with the rebuilt client history. Clients may
+/// re-render attachment/system-reminder context blocks before user turns on
+/// every request, so user text can drift while the rest of the conversation is
+/// identical.
+fn history_matches(stored: &[ChatTurn], incoming: &[ChatTurn]) -> bool {
+    if stored.len() != incoming.len() {
+        return false;
+    }
+    stored.iter().zip(incoming).all(|(a, b)| {
+        if a == b {
+            return true;
+        }
+        if a.role != b.role || a.tool_call_id != b.tool_call_id || a.tool_calls != b.tool_calls {
+            return false;
+        }
+        if a.role == "user" {
+            user_text_matches(&a.text, &b.text)
+        } else {
+            a.text == b.text
+        }
+    })
+}
+
+fn user_text_matches(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    if a == b {
+        return true;
+    }
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a.ends_with(b) || b.ends_with(a) {
+        return true;
+    }
+    let a = strip_system_reminders(a);
+    let b = strip_system_reminders(b);
+    let (a, b) = (a.trim(), b.trim());
+    a == b || (!a.is_empty() && !b.is_empty() && (a.ends_with(b) || b.ends_with(a)))
+}
+
+fn strip_system_reminders(text: &str) -> String {
+    const OPEN: &str = "<system-reminder";
+    const CLOSE: &str = "</system-reminder>";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(OPEN) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let Some(open_end) = after.find('>') else {
+            break;
+        };
+        let Some(close_rel) = after[open_end..].find(CLOSE) else {
+            break;
+        };
+        rest = &after[open_end + close_rel + CLOSE.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1280,5 +1410,34 @@ mod tests {
             classify_refusal("plain failure"),
             BridgeError::Refusal(_)
         ));
+    }
+
+    #[test]
+    fn tolerant_history_matching_ignores_injected_user_context() {
+        assert!(user_text_matches(
+            "hi",
+            "<system-reminder>\ncontext block\n</system-reminder>\nhi"
+        ));
+        assert!(user_text_matches(
+            "prefix\n<system-reminder>\nctx\n</system-reminder>\nread a.txt",
+            "read a.txt"
+        ));
+        assert!(!user_text_matches("read a.txt", "delete a.txt"));
+
+        let stored = vec![
+            turn("user", "hi"),
+            turn("assistant", "hello"),
+            turn("user", "next"),
+        ];
+        let drifted = vec![
+            turn("user", "<system-reminder>\nenv\n</system-reminder>\nhi"),
+            turn("assistant", "hello"),
+            turn("user", "next"),
+        ];
+        assert!(history_matches(&stored, &drifted));
+
+        let mut changed = drifted;
+        changed[1] = turn("assistant", "different");
+        assert!(!history_matches(&stored, &changed));
     }
 }

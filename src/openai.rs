@@ -661,8 +661,10 @@ pub fn normalize_request(
 
 /// Stable fingerprint of the tool definitions for session pool matching.
 pub fn tools_fingerprint(tools: &[ToolDefinition]) -> String {
+    let mut sorted: Vec<&ToolDefinition> = tools.iter().collect();
+    sorted.sort_by(|a, b| a.function.name.cmp(&b.function.name));
     let mut hasher = DefaultHasher::new();
-    serde_json::to_string(tools)
+    serde_json::to_string(&sorted)
         .unwrap_or_default()
         .hash(&mut hasher);
     format!("{:016x}", hasher.finish())

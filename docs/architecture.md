@@ -85,12 +85,13 @@ CodeBuddy 2.186.0 的 `codebuddy --serve` 里，系统提示只能在进程级�
 
 ## 会话池
 
-- 键：`model` + `system_text` + 客户端 `user` 字段 + 完整 `messages_before`
-- 匹配成功：拿该 session 的 turn 锁后二次校验历史，未变则复用
-- 匹配失败：`session/new`（并按需 `session/set_model`）后新建，把请求历史记为初始 `history`
+- 键：`model` + `system_text` + 客户端 `user` 字段 + `tools_fingerprint`（工具定义按函数名排序后计算，与下发顺序无关）+ `messages_before`
+- 匹配成功：跳过正在挂起工具回合的 session（`suspended` 标记），拿该 session 的 turn 锁后二次校验历史；精确相等优先，否则走兼容匹配：回合数、角色序列、`tool_calls`/`tool_call_id` 与 assistant/tool 回合文本必须相等，user 回合允许因客户端每轮重渲染附件或 `<system-reminder>` 上下文块造成的差异（一方是另一方后缀，或剥离 `system-reminder` 块后相等）
+- 匹配失败：先取消本后端所有已放弃的挂起工具回合（释放 serve 的 prompt 槽位并发送 `session/cancel`），再 `session/new`（并按需 `session/set_model`）后新建，把请求历史记为初始 `history`
 - 成功结束后 `history = 本次 all_turns + assistant 文本`
 - 出错、refusal 或客户端断开：移除该 session，并异步发送 `session/cancel` 通知
 - TTL（默认 1800s）与数量上限（默认 64）按最近使用时间淘汰
+- 准备会话（池匹配、`session/new`、`session/set_model`）和等待 serve 接受 `session/prompt` 都受 `stream_idle_timeout_secs` 限制，超时返回 504 `timeout_error`
 
 ## 模型列表与默认模型（实时目录）
 
@@ -107,11 +108,11 @@ CodeBuddy 2.186.0 的 `codebuddy --serve` 里，系统提示只能在进程级�
 请求里的 OpenAI `tools` 不直接传给 CodeBuddy 模型接口，而是由 bridge 转成一个按会话隔离的本地 MCP 服务：
 
 1. `normalize_request` 解析 `tools`（仅 `type = "function"`）并计算 `tools_fingerprint`；会话池键加入该指纹，工具集变化时新建 CodeBuddy session。
-2. `create_session` 在 `ToolBridge` 注册随机 token 对应的工具目录，并在 ACP `session/new` 的 `mcpServers` 里挂载 `{ "type": "http", "name": "bridge", "url": "http://<bridge>/mcp/<token>", "headers": [] }`。serve 以 `--tools ""` 保持内置工具禁用，`CODEBUDDY_DEFER_TOOL_LOADING=0` 让 MCP 工具直接进入模型工具列表；`--permission-mode dontAsk` 下 MCP 工具可直接调用（实测）。
+2. 每个 `CodeBuddyBackend`（即每个 serve 实例）创建时生成一个稳定的 MCP token（`serve-<uuid>`），同一 serve 上所有 session 的 `session/new` 都挂载同一个 `{ "type": "http", "name": "bridge", "url": "http://<bridge>/mcp/<token>", "headers": [] }`，并在建 session 前把 `req.tools` 写入该 token 的工具目录。CodeBuddy CLI 的 dynamic MCP 配置是进程级单槽，URL 变化会替换并关闭旧 MCP 连接，所以不能按 session 换 URL；相同 URL 下 reconcile 会保留运行中的 MCP 连接。serve 以 `--tools ""` 保持内置工具禁用，`CODEBUDDY_DEFER_TOOL_LOADING=0` 让 MCP 工具直接进入模型工具列表；`--permission-mode dontAsk` 下 MCP 工具可直接调用（实测）。
 3. bridge 的 `/mcp/{token}` 端点实现 MCP JSON-RPC 子集：`initialize`、`notifications/initialized`（202）、`ping`、`tools/list`、`tools/call`；GET 返回 405，CodeBuddy 的 MCP 客户端接受。
-4. 模型调用 MCP `tools/call` 时，HTTP handler 生成 `call_<uuid>`、在 `ToolBridge` 登记一个等待结果的 oneshot，并把调用发给当前回合的 channel。回合循环 `select!` 到该调用后，再等 80ms 收集并行调用，生成 `ToolCall` 列表，然后把 CodeBuddy 的 `RpcStream`、回合锁和清理守卫移入 `SuspendedTurn`（按工具调用 ID 建索引），再向 OpenAI 客户端发出 `ToolCalls`、usage（若有）和 `finish_reason: "tool_calls"`。
+4. 模型调用 MCP `tools/call` 时，HTTP handler 生成 `call_<uuid>`、在 `ToolBridge` 登记一个等待结果的 oneshot，并把调用发给当前聚焦的回合 channel（同一 token 可能同时有多个等待中的 `drive_turn`，每个回合收到上游事件时都会重新聚焦自己，serve 一次只执行一个 prompt）。回合循环 `select!` 到该调用后，再等 80ms 收集并行调用，生成 `ToolCall` 列表，然后把 CodeBuddy 的 `RpcStream`、回合锁和清理守卫移入 `SuspendedTurn`（按工具调用 ID 建索引），再向 OpenAI 客户端发出 `ToolCalls`、usage（若有）和 `finish_reason: "tool_calls"`。
 5. 客户端执行工具后发出下一请求，末尾是 `role: "tool"` 消息（或工具结果后跟一条插话 `user` 消息）；`normalize_request` 把它们提取为 `tool_results` 与可选的 `mid_turn_user`。后端按 tool_call_id 取出 `SuspendedTurn`，校验该回合所有挂起调用都有结果，逐一触发 `ToolBridge` 的 oneshot（结果为 `ToolCallOutput { text, images }`，MCP 端返回 text 块与 image 块），让挂起的 MCP HTTP 响应返回给 CodeBuddy；然后在**同一个** `session/prompt` SSE 流上继续读取，作为这次请求的新响应流返回。模型继续发起新的工具调用时会再次挂起，直到给出最终文本。
-6. 回合最终完成时历史更新为「本次请求的 `all_turns` + 最终 assistant 文本」，会话继续留在池中供后续普通请求复用。挂起回合超过 `session_ttl_secs` 由后台 reaper（30s 周期）清理并取消 session；`SuspendedTurn` 被丢弃时清理守卫会发送 `session/cancel` 并让挂起 MCP 调用返回错误。CodeBuddy MCP 工具默认超时为 1 小时（`MCP_TOOL_TIMEOUT` 可调），足以等待客户端执行和授权。
+6. 回合最终完成时历史更新为「本次请求的 `all_turns` + 最终 assistant 文本」，会话继续留在池中供后续普通请求复用。挂起回合超过 `session_ttl_secs` 由后台 reaper（30s 周期）清理并取消 session；新建 session（匹配失败走新回合）前会取消本后端遗留的挂起回合，避免已放弃的回合占住 serve 的 prompt 槽位、让后续 prompt 永久排队；`SuspendedTurn` 被丢弃时清理守卫会发送 `session/cancel` 并让挂起 MCP 调用返回错误。CodeBuddy MCP 工具默认超时为 1 小时（`MCP_TOOL_TIMEOUT` 可调），足以等待客户端执行和授权。
 
 ## 事件映射
 

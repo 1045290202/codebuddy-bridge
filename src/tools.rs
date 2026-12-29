@@ -28,9 +28,11 @@ pub struct ToolCallOutput {
     pub images: Vec<ImagePart>,
 }
 
-struct ActiveTurn {
-    turn_id: String,
-    sender: mpsc::UnboundedSender<IncomingToolCall>,
+#[derive(Default)]
+struct ActiveTurns {
+    senders: HashMap<String, mpsc::UnboundedSender<IncomingToolCall>>,
+    order: Vec<String>,
+    focused: Option<String>,
 }
 
 /// Removes an active-turn registration when a prompt turn stops reading events.
@@ -38,6 +40,14 @@ pub struct ActiveTurnGuard {
     bridge: Arc<ToolBridge>,
     token: String,
     turn_id: String,
+}
+
+impl ActiveTurnGuard {
+    /// Mark this turn as the one currently executing in the upstream serve so
+    /// incoming MCP `tools/call` requests are routed to it.
+    pub fn focus(&self) {
+        self.bridge.focus_active(&self.token, &self.turn_id);
+    }
 }
 
 impl Drop for ActiveTurnGuard {
@@ -49,7 +59,7 @@ impl Drop for ActiveTurnGuard {
 /// Shared state for the local MCP endpoint and pending tool results.
 pub struct ToolBridge {
     catalogs: StdMutex<HashMap<String, Vec<ToolDefinition>>>,
-    active_turns: StdMutex<HashMap<String, ActiveTurn>>,
+    active_turns: StdMutex<HashMap<String, ActiveTurns>>,
     pending_results: StdMutex<HashMap<String, oneshot::Sender<ToolCallOutput>>>,
 }
 
@@ -69,7 +79,7 @@ impl ToolBridge {
         }
     }
 
-    /// Register a session's OpenAI tools under an MCP token.
+    /// Register or replace the OpenAI tools exposed under an MCP token.
     pub fn register_catalog(&self, token: &str, tools: Vec<ToolDefinition>) {
         self.catalogs
             .lock()
@@ -77,7 +87,7 @@ impl ToolBridge {
             .insert(token.to_string(), tools);
     }
 
-    /// Drop a session's tool catalog and active turn registration.
+    /// Drop a token's tool catalog and active turn registrations.
     pub fn unregister_catalog(&self, token: &str) {
         self.catalogs
             .lock()
@@ -98,23 +108,18 @@ impl ToolBridge {
             .cloned()
     }
 
-    /// Register the active prompt reader for a token.
+    /// Register an active prompt reader for a token.
     pub fn register_active(
         self: &Arc<Self>,
         token: &str,
         sender: mpsc::UnboundedSender<IncomingToolCall>,
     ) -> ActiveTurnGuard {
         let turn_id = uuid::Uuid::new_v4().simple().to_string();
-        self.active_turns
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                token.to_string(),
-                ActiveTurn {
-                    turn_id: turn_id.clone(),
-                    sender,
-                },
-            );
+        let mut map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+        let turns = map.entry(token.to_string()).or_default();
+        turns.order.push(turn_id.clone());
+        turns.senders.insert(turn_id.clone(), sender);
+        turns.focused = Some(turn_id.clone());
         ActiveTurnGuard {
             bridge: self.clone(),
             token: token.to_string(),
@@ -122,13 +127,26 @@ impl ToolBridge {
         }
     }
 
+    fn focus_active(&self, token: &str, turn_id: &str) {
+        let mut map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(turns) = map.get_mut(token) {
+            if turns.senders.contains_key(turn_id) {
+                turns.focused = Some(turn_id.to_string());
+            }
+        }
+    }
+
     fn unregister_active(&self, token: &str, turn_id: &str) {
         let mut map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
-        if map
-            .get(token)
-            .is_some_and(|active| active.turn_id == turn_id)
-        {
-            map.remove(token);
+        if let Some(turns) = map.get_mut(token) {
+            turns.senders.remove(turn_id);
+            turns.order.retain(|id| id != turn_id);
+            if turns.focused.as_deref() == Some(turn_id) {
+                turns.focused = turns.order.last().cloned();
+            }
+            if turns.senders.is_empty() {
+                map.remove(token);
+            }
         }
     }
 
@@ -151,7 +169,20 @@ impl ToolBridge {
         }
         let sender = {
             let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
-            map.get(token).map(|active| active.sender.clone())
+            map.get(token).and_then(|turns| {
+                turns
+                    .focused
+                    .as_ref()
+                    .and_then(|id| turns.senders.get(id))
+                    .or_else(|| {
+                        turns
+                            .order
+                            .iter()
+                            .rev()
+                            .find_map(|id| turns.senders.get(id))
+                    })
+                    .cloned()
+            })
         };
         let Some(sender) = sender else {
             return Err("no active chat turn for MCP session".to_string());
