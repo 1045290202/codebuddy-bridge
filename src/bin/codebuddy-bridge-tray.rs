@@ -254,8 +254,8 @@ mod imp {
         // Write through a temp file so a crash or an interrupted write can
         // never leave the user with a truncated configuration.
         let tmp_path = config_path.with_extension("toml.migrating");
-        let written = fs::write(&tmp_path, doc.to_string())
-            .and_then(|()| fs::rename(&tmp_path, config_path));
+        let written =
+            fs::write(&tmp_path, doc.to_string()).and_then(|()| fs::rename(&tmp_path, config_path));
         if written.is_err() {
             let _ = fs::remove_file(&tmp_path);
         }
@@ -447,7 +447,8 @@ mod imp {
 
     /// Number of processes still alive inside a job object.
     fn job_process_count(job: HANDLE) -> Option<u32> {
-        let mut buf = vec![0u8; size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() + 256 * size_of::<usize>()];
+        let mut buf =
+            vec![0u8; size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() + 256 * size_of::<usize>()];
         let mut returned: u32 = 0;
         let ok = unsafe {
             QueryInformationJobObject(
@@ -581,8 +582,8 @@ mod imp {
                     size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
                 )
             } != 0;
-            let assigned = configured
-                && unsafe { AssignProcessToJobObject(job, process_handle) } != 0;
+            let assigned =
+                configured && unsafe { AssignProcessToJobObject(job, process_handle) } != 0;
             job_ready = assigned;
             if !assigned {
                 append_log(

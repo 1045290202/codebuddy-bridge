@@ -36,6 +36,7 @@ struct Inner {
     tools: Arc<ToolBridge>,
     mcp_base_url: String,
     instances: Mutex<HashMap<String, Arc<PromptInstance>>>,
+    catalog_instance: Mutex<Option<Arc<PromptInstance>>>,
 }
 
 struct PromptInstance {
@@ -98,6 +99,7 @@ impl CodeBuddyRouter {
                 tools,
                 mcp_base_url,
                 instances: Mutex::new(HashMap::new()),
+                catalog_instance: Mutex::new(None),
             }),
         })
     }
@@ -123,21 +125,13 @@ impl CodeBuddyRouter {
         Err(last_err.unwrap_or_else(|| BridgeError::UpstreamUnavailable("no live upstream".into())))
     }
 
-    /// Fetch the CodeBuddy account model catalog, reusing a live serve
-    /// instance when one exists.
+    /// Fetch the CodeBuddy account model catalog on a dedicated catalog-only
+    /// serve. CodeBuddy keeps dynamic MCP config process-wide: a `session/new`
+    /// on a chat serve reconciles and can evict the `bridge` MCP connection of
+    /// a suspended tool turn, so catalog queries must never share chat serves.
     pub async fn list_models(&self) -> Result<AvailableModels, BridgeError> {
         let cwd = self.inner.cwd.to_string_lossy().into_owned();
-        let existing: Option<Arc<PromptInstance>> = {
-            let map = self.inner.instances.lock().await;
-            map.get("").or_else(|| map.values().next()).cloned()
-        };
-        let instance = match existing {
-            Some(instance) => {
-                *instance.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-                instance
-            }
-            None => self.acquire("").await?,
-        };
+        let instance = self.catalog_instance().await?;
         instance.client.list_models(&cwd).await
     }
 
@@ -147,9 +141,28 @@ impl CodeBuddyRouter {
             let mut map = self.inner.instances.lock().await;
             map.drain().map(|(_, instance)| instance).collect()
         };
-        for instance in &instances {
+        let catalog = self.inner.catalog_instance.lock().await.take();
+        for instance in instances.iter().chain(catalog.iter()) {
             instance.client.close().await;
         }
+    }
+
+    async fn catalog_instance(&self) -> Result<Arc<PromptInstance>, BridgeError> {
+        let mut slot = self.inner.catalog_instance.lock().await;
+        if let Some(instance) = slot.as_ref() {
+            return Ok(instance.clone());
+        }
+        let chat_ports: Vec<u16> = {
+            let map = self.inner.instances.lock().await;
+            map.values().map(|instance| instance.port).collect()
+        };
+        let port = self.allocate_port(&chat_ports).await?;
+        tracing::info!(port, "spawning catalog-only codebuddy serve instance");
+        let instance = self
+            .spawn_instance(port, SystemPromptArg::Inline(" ".to_string()), None)
+            .await?;
+        *slot = Some(instance.clone());
+        Ok(instance)
     }
 
     async fn acquire(&self, system_text: &str) -> Result<Arc<PromptInstance>, BridgeError> {
@@ -186,7 +199,8 @@ impl CodeBuddyRouter {
             }
         }
 
-        let port = self.allocate_port(&map).await?;
+        let chat_ports: Vec<u16> = map.values().map(|instance| instance.port).collect();
+        let port = self.allocate_port(&chat_ports).await?;
         let (prompt_arg, prompt_file) = if key.is_empty() {
             (SystemPromptArg::Inline(" ".to_string()), None)
         } else {
@@ -212,6 +226,17 @@ impl CodeBuddyRouter {
             system_chars = key.chars().count(),
             "spawning per-system-prompt codebuddy serve"
         );
+        let instance = self.spawn_instance(port, prompt_arg, prompt_file).await?;
+        map.insert(key, instance.clone());
+        Ok(instance)
+    }
+
+    async fn spawn_instance(
+        &self,
+        port: u16,
+        prompt_arg: SystemPromptArg,
+        prompt_file: Option<PathBuf>,
+    ) -> Result<Arc<PromptInstance>, BridgeError> {
         let serve = spawn_serve_on(&self.inner.cfg, port, prompt_arg).await?;
         let base_url = format!("http://127.0.0.1:{port}");
         let client = Arc::new(AcpClient::new(base_url, None)?);
@@ -228,7 +253,7 @@ impl CodeBuddyRouter {
                 mcp_base_url: self.inner.mcp_base_url.clone(),
             },
         ));
-        let instance = Arc::new(PromptInstance {
+        Ok(Arc::new(PromptInstance {
             port,
             _serve: serve,
             prompt_file,
@@ -236,15 +261,10 @@ impl CodeBuddyRouter {
             backend,
             last_used: StdMutex::new(Instant::now()),
             inflight: AtomicUsize::new(0),
-        });
-        map.insert(key, instance.clone());
-        Ok(instance)
+        }))
     }
 
-    async fn allocate_port(
-        &self,
-        map: &HashMap<String, Arc<PromptInstance>>,
-    ) -> Result<u16, BridgeError> {
+    async fn allocate_port(&self, reserved: &[u16]) -> Result<u16, BridgeError> {
         let start = self.inner.cfg.port;
         for offset in 0..64u16 {
             let Some(port) = start.checked_add(offset) else {
@@ -253,7 +273,7 @@ impl CodeBuddyRouter {
             if port == 0 || port == u16::MAX {
                 continue;
             }
-            if map.values().any(|instance| instance.port == port) {
+            if reserved.contains(&port) {
                 continue;
             }
             if tokio::net::TcpListener::bind(("127.0.0.1", port))
@@ -284,5 +304,40 @@ impl AgentBackend for CodeBuddyRouter {
                 yield event?;
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn allocate_port_skips_bound_and_reserved_ports() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let bound = listener.local_addr().unwrap().port();
+        if bound >= u16::MAX - 64 {
+            return;
+        }
+        let profile_dir =
+            std::env::temp_dir().join(format!("cb-router-test-{}", uuid::Uuid::new_v4().simple()));
+        let cfg = CodeBuddyConfig {
+            port: bound,
+            profile_dir: profile_dir.clone(),
+            ..Default::default()
+        };
+        let router = CodeBuddyRouter::new(
+            cfg,
+            Arc::new(ToolBridge::new()),
+            "http://127.0.0.1:1".to_string(),
+        )
+        .unwrap();
+        let reserved = bound + 1;
+        let port = router.allocate_port(&[reserved]).await.unwrap();
+        assert!(port != bound && port != reserved);
+        drop(router);
+        drop(listener);
+        let _ = std::fs::remove_dir_all(profile_dir);
     }
 }
