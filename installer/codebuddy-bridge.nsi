@@ -3,7 +3,7 @@ ManifestDPIAware true
 !include "MUI2.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.3.2"
+  !define APP_VERSION "0.3.3"
 !endif
 
 !define APP_NAME "CodeBuddy Bridge"
