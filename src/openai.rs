@@ -501,13 +501,19 @@ pub fn normalize_request(
         ));
     }
     let model = resolve_model(req.model.as_deref(), default_model)?;
-    let tools: Vec<ToolDefinition> = req
-        .tools
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|tool| tool.kind.is_empty() || tool.kind == "function")
-        .filter(|tool| !tool.function.name.trim().is_empty())
-        .collect();
+    let mut tools: Vec<ToolDefinition> = Vec::new();
+    for tool in req.tools.unwrap_or_default() {
+        if !tool.kind.is_empty() && tool.kind != "function" {
+            return Err(BridgeError::InvalidRequest(format!(
+                "unsupported tool type `{}`; only `function` tools are supported",
+                tool.kind
+            )));
+        }
+        if tool.function.name.trim().is_empty() {
+            continue;
+        }
+        tools.push(tool);
+    }
     let tools_fingerprint = tools_fingerprint(&tools);
     let mut system_parts: Vec<String> = Vec::new();
     let mut parsed_turns: Vec<(ChatTurn, Vec<ImagePart>)> = Vec::new();
@@ -522,11 +528,15 @@ pub fn normalize_request(
             continue;
         }
         let mut text = parsed.text;
-        for img in &parsed.images {
-            if !text.is_empty() && !text.ends_with('\n') {
-                text.push('\n');
+        // Tool results forward their images as real image blocks, so a textual
+        // placeholder would duplicate them for the model.
+        if role != "tool" {
+            for img in &parsed.images {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&image_placeholder(&img.mime_type, &img.data));
             }
-            text.push_str(&image_placeholder(&img.mime_type, &img.data));
         }
         let tool_calls = if role == "assistant" {
             msg.tool_calls.clone().unwrap_or_default()
@@ -718,7 +728,9 @@ fn parse_content(msg: &ChatMessage) -> Result<ParsedContent, BridgeError> {
 fn parse_data_url(url: &str) -> Option<(&str, &str)> {
     let rest = url.strip_prefix("data:")?;
     let (meta, data) = rest.split_once(',')?;
-    let mime = meta.strip_suffix(";base64")?;
+    let meta = meta.strip_suffix(";base64")?;
+    // `data:image/png;charset=utf-8;base64,...` must yield `image/png`.
+    let mime = meta.split(';').next().unwrap_or("").trim();
     if mime.is_empty() || data.is_empty() {
         return None;
     }
@@ -1041,13 +1053,57 @@ mod tests {
             out.tool_results,
             vec![ToolResult {
                 tool_call_id: "call_1".to_string(),
-                text: format!("screenshot\n{}", image_placeholder("image/png", "QUJD")),
+                // No textual placeholder: the image is forwarded as a real block.
+                text: "screenshot".to_string(),
                 images: vec![ImagePart {
                     mime_type: "image/png".to_string(),
                     data: "QUJD".to_string(),
                 }],
             }]
         );
+    }
+
+    #[test]
+    fn rejects_unsupported_tool_types() {
+        let mut req = ChatCompletionRequest {
+            model: None,
+            messages: vec![msg("user", "hi")],
+            stream: false,
+            stream_options: None,
+            user: None,
+            max_tokens: None,
+            max_completion_tokens: None,
+            tools: Some(vec![ToolDefinition {
+                kind: "code_interpreter".to_string(),
+                function: FunctionDefinition {
+                    name: "run".to_string(),
+                    description: String::new(),
+                    parameters: None,
+                },
+            }]),
+            extra: Map::new(),
+        };
+        let err = normalize_request(req.clone(), "hy4.1-flash").unwrap_err();
+        assert!(matches!(err, BridgeError::InvalidRequest(_)));
+
+        req.tools = Some(vec![ToolDefinition {
+            kind: "function".to_string(),
+            function: FunctionDefinition {
+                name: "run".to_string(),
+                description: String::new(),
+                parameters: None,
+            },
+        }]);
+        assert!(normalize_request(req, "hy4.1-flash").is_ok());
+    }
+
+    #[test]
+    fn parses_data_url_with_extra_parameters() {
+        let (mime, data) = parse_data_url("data:image/png;charset=utf-8;base64,QUJD").unwrap();
+        assert_eq!(mime, "image/png");
+        assert_eq!(data, "QUJD");
+        assert!(parse_data_url("data:;base64,QUJD").is_none());
+        assert!(parse_data_url("https://example.com/a.png").is_none());
     }
 
     #[test]

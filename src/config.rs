@@ -184,9 +184,18 @@ impl CodeBuddyConfig {
     }
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim();
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
 impl Config {
-    /// Load configuration from an explicit path, or `./codebuddy-bridge.toml`
-    /// when present, falling back to built-in defaults.
+    /// Load configuration from an explicit path, or `./codebuddy-bridge.toml`    /// when present, falling back to built-in defaults.
     pub fn load(path: Option<&Path>) -> Result<Self, BridgeError> {
         let cfg = match path {
             Some(path) => Self::from_file(path)?,
@@ -230,7 +239,20 @@ impl Config {
 
     /// Validate cross-field constraints.
     pub fn validate(&self) -> Result<(), BridgeError> {
+        if !self.server.listen.ip().is_loopback() && self.server.api_key.is_empty() {
+            return Err(BridgeError::Config(format!(
+                "server.listen ({}) is reachable from other machines but server.api_key is empty; \
+                 set an api_key or bind to a loopback address",
+                self.server.listen
+            )));
+        }
         if self.codebuddy.managed {
+            if !is_loopback_host(&self.codebuddy.host) {
+                return Err(BridgeError::Config(format!(
+                    "codebuddy.host ({}) must be a loopback address because the managed serve runs with --auth none",
+                    self.codebuddy.host
+                )));
+            }
             if self.codebuddy.port == 0 {
                 return Err(BridgeError::Config(
                     "codebuddy.port must not be 0 when managed = true".to_string(),
@@ -298,6 +320,24 @@ mod tests {
         let mut cfg = Config::default();
         cfg.server.listen = "127.0.0.1:8322".parse().unwrap();
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_exposed_listener_without_api_key() {
+        let mut cfg = Config::default();
+        cfg.server.listen = "0.0.0.0:8321".parse().unwrap();
+        assert!(cfg.validate().is_err());
+        cfg.server.api_key = "secret".to_string();
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_non_loopback_upstream_host() {
+        let mut cfg = Config::default();
+        cfg.codebuddy.host = "0.0.0.0".to_string();
+        assert!(cfg.validate().is_err());
+        cfg.codebuddy.host = "localhost".to_string();
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

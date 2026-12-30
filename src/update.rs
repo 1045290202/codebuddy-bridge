@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use reqwest::header::USER_AGENT;
+use reqwest::redirect::Policy;
 use serde::Deserialize;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const GITHUB_REPO: &str = "1045290202/codebuddy-bridge";
 
@@ -112,11 +113,13 @@ pub fn parse_release_json(json: &str) -> anyhow::Result<ReleaseInfo> {
         let lower = name.to_ascii_lowercase();
         lower.starts_with("codebuddybridge-setup-") && lower.ends_with(".exe")
     };
+    let matches_tag = |name: &str| !version.is_empty() && name.contains(version.as_str());
 
     let asset = raw
         .assets
         .iter()
-        .find(|a| is_setup_exe(&a.name))
+        .find(|a| is_setup_exe(&a.name) && matches_tag(&a.name))
+        .or_else(|| raw.assets.iter().find(|a| is_setup_exe(&a.name)))
         .or_else(|| raw.assets.iter().find(|a| is_exe(&a.name)));
 
     let (asset_url, asset_name) = match asset {
@@ -164,7 +167,8 @@ fn tag_from_location(location: &str) -> Option<&str> {
     if tag.is_empty() { None } else { Some(tag) }
 }
 
-fn pick_installer_from_expanded_assets(html: &str) -> Option<(String, String)> {
+fn pick_installer_from_expanded_assets(html: &str, tag: &str) -> Option<(String, String)> {
+    let version = tag.trim().trim_start_matches(['v', 'V']);
     let mut candidates = Vec::new();
     for segment in html.split("href=\"").skip(1) {
         let Some(end) = segment.find('"') else {
@@ -188,13 +192,19 @@ fn pick_installer_from_expanded_assets(html: &str) -> Option<(String, String)> {
         let is_setup = name
             .to_ascii_lowercase()
             .starts_with("codebuddybridge-setup-");
-        candidates.push((is_setup, name.to_string(), url));
+        let matches_tag = !version.is_empty() && name.contains(version);
+        candidates.push((matches_tag, is_setup, name.to_string(), url));
     }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.sort_by_key(|(matches_tag, is_setup, _, _)| {
+        (
+            std::cmp::Reverse(*matches_tag),
+            std::cmp::Reverse(*is_setup),
+        )
+    });
     candidates
         .into_iter()
         .next()
-        .map(|(_, name, url)| (name, url))
+        .map(|(_, _, name, url)| (name, url))
 }
 
 pub async fn fetch_latest_release(timeout: Duration) -> anyhow::Result<ReleaseInfo> {
@@ -260,7 +270,20 @@ pub async fn fetch_latest_release(timeout: Duration) -> anyhow::Result<ReleaseIn
 }
 
 async fn fetch_release_asset(tag: &str, timeout: Duration) -> Option<(String, String)> {
-    let client = reqwest::Client::builder().timeout(timeout).build().ok()?;
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many redirects");
+            }
+            if is_trusted_download_url(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.error("redirect to untrusted host")
+            }
+        }))
+        .build()
+        .ok()?;
     let url = format!("https://github.com/{GITHUB_REPO}/releases/expanded_assets/{tag}");
     let resp = client
         .get(&url)
@@ -272,7 +295,7 @@ async fn fetch_release_asset(tag: &str, timeout: Duration) -> Option<(String, St
         return None;
     }
     let html = resp.text().await.ok()?;
-    pick_installer_from_expanded_assets(&html)
+    pick_installer_from_expanded_assets(&html, tag)
 }
 
 async fn remove_if_exists(path: &Path) -> std::io::Result<()> {
@@ -284,7 +307,44 @@ async fn remove_if_exists(path: &Path) -> std::io::Result<()> {
 }
 
 fn part_path_for(dest: &Path) -> PathBuf {
-    dest.with_extension("exe.part")
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "installer".to_string());
+    dest.with_file_name(format!("{name}.{}.part", uuid::Uuid::new_v4().simple()))
+}
+
+/// Hosts the installer may be downloaded from. Anything else (including plain
+/// HTTP) is rejected so a hijacked redirect cannot swap the executable.
+fn is_trusted_download_url(url: &reqwest::Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    host == "github.com"
+        || host.ends_with(".github.com")
+        || host == "githubusercontent.com"
+        || host.ends_with(".githubusercontent.com")
+}
+
+/// Build a collision-resistant installer path inside `dir` for `version`.
+pub fn unique_installer_path(dir: &Path, version: &str) -> PathBuf {
+    let safe: String = version
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+        .collect();
+    let safe = if safe.is_empty() {
+        "unknown".to_string()
+    } else {
+        safe
+    };
+    dir.join(format!(
+        "CodeBuddyBridge-Setup-{safe}-{}.exe",
+        uuid::Uuid::new_v4().simple()
+    ))
 }
 
 pub async fn download_installer(url: &str, dest: &Path) -> anyhow::Result<()> {
@@ -294,13 +354,28 @@ pub async fn download_installer(url: &str, dest: &Path) -> anyhow::Result<()> {
             .with_context(|| format!("create directory {}", parent.display()))?;
     }
 
+    let parsed = reqwest::Url::parse(url).with_context(|| format!("invalid download URL {url}"))?;
+    if !is_trusted_download_url(&parsed) {
+        bail!("refusing to download installer from untrusted URL {url}");
+    }
+
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(300))
+        .redirect(Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many redirects");
+            }
+            if is_trusted_download_url(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.error("redirect to untrusted download host")
+            }
+        }))
         .build()
         .context("build download HTTP client")?;
     let mut resp = client
-        .get(url)
+        .get(parsed)
         .header(USER_AGENT, user_agent())
         .send()
         .await
@@ -312,16 +387,41 @@ pub async fn download_installer(url: &str, dest: &Path) -> anyhow::Result<()> {
         bail!("download installer failed with HTTP {status}: {summary}");
     }
 
+    let expected_len = resp.content_length();
     let part_path = part_path_for(dest);
     let result = async {
-        let mut file = tokio::fs::File::create(&part_path)
+        // `create_new` fails instead of following a pre-planted symlink or
+        // truncating an existing file at this path.
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part_path)
             .await
             .with_context(|| format!("create temp file {}", part_path.display()))?;
+        let mut written: u64 = 0;
         while let Some(chunk) = resp.chunk().await? {
             file.write_all(&chunk).await?;
+            written += chunk.len() as u64;
         }
         file.flush().await?;
         drop(file);
+
+        if let Some(expected) = expected_len
+            && written != expected
+        {
+            bail!("downloaded {written} bytes but the server announced {expected}");
+        }
+
+        let mut head = [0u8; 2];
+        tokio::fs::File::open(&part_path)
+            .await
+            .with_context(|| format!("reopen {}", part_path.display()))?
+            .read_exact(&mut head)
+            .await
+            .context("read installer header")?;
+        if &head != b"MZ" {
+            bail!("downloaded file is not a Windows executable");
+        }
 
         remove_if_exists(dest).await?;
         tokio::fs::rename(&part_path, dest)
@@ -363,13 +463,54 @@ mod tests {
             <a href="/1045290202/codebuddy-bridge/releases/download/v0.3.0/CodeBuddyBridge-Setup-0.3.0.exe" rel="nofollow">setup</a>
             <a href="/1045290202/codebuddy-bridge/releases/download/v0.3.0/CodeBuddyBridge-Setup-0.3.0.exe.blockmap">map</a>
         "##;
-        let (name, url) = pick_installer_from_expanded_assets(html).unwrap();
+        let (name, url) = pick_installer_from_expanded_assets(html, "v0.3.0").unwrap();
         assert_eq!(name, "CodeBuddyBridge-Setup-0.3.0.exe");
         assert_eq!(
             url,
             "https://github.com/1045290202/codebuddy-bridge/releases/download/v0.3.0/CodeBuddyBridge-Setup-0.3.0.exe"
         );
-        assert!(pick_installer_from_expanded_assets("<html></html>").is_none());
+        assert!(pick_installer_from_expanded_assets("<html></html>", "v0.3.0").is_none());
+    }
+
+    #[test]
+    fn expanded_assets_prefers_asset_matching_the_release_tag() {
+        let html = r##"
+            <a href="/1045290202/codebuddy-bridge/releases/download/v0.2.9/CodeBuddyBridge-Setup-0.2.9.exe">old</a>
+            <a href="/1045290202/codebuddy-bridge/releases/download/v0.3.0/CodeBuddyBridge-Setup-0.3.0.exe">new</a>
+        "##;
+        let (name, _) = pick_installer_from_expanded_assets(html, "v0.3.0").unwrap();
+        assert_eq!(name, "CodeBuddyBridge-Setup-0.3.0.exe");
+    }
+
+    #[test]
+    fn rejects_untrusted_download_urls() {
+        for bad in [
+            "http://github.com/x/CodeBuddyBridge-Setup-0.3.0.exe",
+            "https://evil.example.com/CodeBuddyBridge-Setup-0.3.0.exe",
+            "https://github.com.evil.example.com/CodeBuddyBridge-Setup-0.3.0.exe",
+            "file:///C:/tmp/setup.exe",
+        ] {
+            let url = reqwest::Url::parse(bad).unwrap();
+            assert!(!is_trusted_download_url(&url), "{bad} must be rejected");
+        }
+        for good in [
+            "https://github.com/x/releases/download/v1/CodeBuddyBridge-Setup-1.exe",
+            "https://objects.githubusercontent.com/github-production-release-asset/x",
+            "https://release-assets.githubusercontent.com/x",
+        ] {
+            let url = reqwest::Url::parse(good).unwrap();
+            assert!(is_trusted_download_url(&url), "{good} must be allowed");
+        }
+    }
+
+    #[test]
+    fn unique_installer_paths_do_not_collide() {
+        let dir = Path::new("C:/tmp");
+        let a = unique_installer_path(dir, "0.3.1");
+        let b = unique_installer_path(dir, "0.3.1");
+        assert_ne!(a, b);
+        assert!(a.to_string_lossy().contains("0.3.1"));
+        assert_eq!(unique_installer_path(dir, "../evil").parent(), Some(dir));
     }
 
     #[tokio::test]
@@ -585,14 +726,14 @@ mod tests {
     }
 
     #[test]
-    fn part_path_uses_exe_part_extension() {
-        assert_eq!(
-            part_path_for(Path::new("C:/tmp/CodeBuddyBridge-Setup-0.3.0.exe")),
-            PathBuf::from("C:/tmp/CodeBuddyBridge-Setup-0.3.0.exe.part")
-        );
-        assert_eq!(
-            part_path_for(Path::new("installer")),
-            PathBuf::from("installer.exe.part")
-        );
+    fn part_path_is_unique_and_keeps_the_extension() {
+        let dest = Path::new("C:/tmp/CodeBuddyBridge-Setup-0.3.0.exe");
+        let first = part_path_for(dest);
+        let second = part_path_for(dest);
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), dest.parent());
+        let name = first.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("CodeBuddyBridge-Setup-0.3.0.exe."));
+        assert!(name.ends_with(".part"));
     }
 }

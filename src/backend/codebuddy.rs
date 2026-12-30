@@ -81,6 +81,17 @@ impl CodeBuddyBackend {
         spawn_suspended_reaper(Arc::downgrade(&inner));
         Self { inner }
     }
+
+    /// Whether a tool turn is parked waiting for client tool results.
+    pub fn has_suspended_turns(&self) -> bool {
+        !self
+            .inner
+            .suspended
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .turns
+            .is_empty()
+    }
 }
 
 struct SessionEntry {
@@ -93,6 +104,8 @@ struct SessionEntry {
     history: RwLock<Vec<ChatTurn>>,
     turn_lock: Arc<tokio::sync::Mutex<()>>,
     suspended: AtomicBool,
+    /// A turn currently owns this session; TTL pruning and eviction skip it.
+    busy: AtomicBool,
     last_used: StdMutex<Instant>,
 }
 
@@ -114,6 +127,9 @@ impl SessionPool {
     fn prune(&self, map: &mut HashMap<String, Arc<SessionEntry>>) {
         let now = Instant::now();
         map.retain(|_, entry| {
+            if entry.busy.load(Ordering::SeqCst) {
+                return true;
+            }
             let last = *entry.last_used.lock().unwrap_or_else(|e| e.into_inner());
             now.saturating_duration_since(last) < self.ttl
         });
@@ -178,6 +194,7 @@ impl SessionPool {
         while map.len() >= self.max_sessions {
             let oldest = map
                 .iter()
+                .filter(|(_, entry)| !entry.busy.load(Ordering::SeqCst))
                 .min_by_key(|(_, entry)| *entry.last_used.lock().unwrap_or_else(|e| e.into_inner()))
                 .map(|(id, _)| id.clone());
             match oldest {
@@ -206,35 +223,38 @@ struct Prepared {
 /// Cleans up a session when a turn ends abnormally or its stream is dropped.
 struct TurnGuard {
     inner: Arc<Inner>,
-    session_id: String,
+    entry: Arc<SessionEntry>,
     finished: bool,
 }
 
 impl TurnGuard {
-    fn new(inner: Arc<Inner>, session_id: String) -> Self {
+    fn new(inner: Arc<Inner>, entry: Arc<SessionEntry>) -> Self {
+        entry.busy.store(true, Ordering::SeqCst);
         Self {
             inner,
-            session_id,
+            entry,
             finished: false,
         }
     }
 
     fn disarm(&mut self) {
         self.finished = true;
+        self.entry.busy.store(false, Ordering::SeqCst);
     }
 }
 
 impl Drop for TurnGuard {
     fn drop(&mut self) {
+        self.entry.busy.store(false, Ordering::SeqCst);
         if self.finished {
             return;
         }
-        self.inner.pool.remove(&self.session_id);
+        let session_id = self.entry.session_id.clone();
+        self.inner.pool.remove(&session_id);
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
         let client = self.inner.client.clone();
-        let session_id = self.session_id.clone();
         handle.spawn(async move {
             if let Err(err) = client
                 .notify("session/cancel", json!({ "sessionId": session_id }))
@@ -475,7 +495,8 @@ impl CodeBuddyBackend {
         }
 
         self.inner.cancel_suspended_turns("new session").await;
-        let entry = self.create_session(req).await?;
+        let idle = self.inner.cfg.idle_timeout;
+        let entry = within_idle(idle, "session preparation", self.create_session(req)).await?;
         let guard = entry.turn_lock.clone().lock_owned().await;
         self.inner.pool.insert(entry.clone());
         Ok(Prepared {
@@ -569,6 +590,7 @@ impl CodeBuddyBackend {
                 history: RwLock::new(req.messages_before.clone()),
                 turn_lock: Arc::new(tokio::sync::Mutex::new(())),
                 suspended: AtomicBool::new(false),
+                busy: AtomicBool::new(false),
                 last_used: StdMutex::new(Instant::now()),
             }))
         }
@@ -601,7 +623,9 @@ impl CodeBuddyBackend {
         out: mpsc::Sender<Result<AgentEvent, BridgeError>>,
     ) -> Result<(), BridgeError> {
         let idle = self.inner.cfg.idle_timeout;
-        let prepared = within_idle(idle, "session preparation", self.prepare(&req)).await?;
+        // Queueing behind another turn on the same session is deliberately not
+        // bounded by the idle timeout: waiting is not an upstream stall.
+        let prepared = self.prepare(&req).await?;
         let Prepared {
             entry,
             guard,
@@ -615,7 +639,7 @@ impl CodeBuddyBackend {
             fresh,
             "starting prompt"
         );
-        let cleanup = TurnGuard::new(self.inner.clone(), session_id.clone());
+        let cleanup = TurnGuard::new(self.inner.clone(), entry.clone());
         let (rpc_id, rpc) = within_idle(
             idle,
             "upstream prompt acceptance",

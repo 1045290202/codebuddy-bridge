@@ -76,12 +76,17 @@ impl ModelCatalog {
     }
 
     async fn snapshot(&self) -> Result<CatalogSnapshot, BridgeError> {
-        let mut cache = self.cache.lock().await;
-        if let Some(cached) = cache.as_ref() {
-            if Instant::now() < cached.expires_at {
+        {
+            let cache = self.cache.lock().await;
+            if let Some(cached) = cache.as_ref()
+                && Instant::now() < cached.expires_at
+            {
                 return Ok(cached.snapshot.clone());
             }
         }
+        // The upstream round-trip runs without the cache lock so a slow or hung
+        // serve instance cannot stall every other `/v1/models` and default-model
+        // lookup behind it.
         let fetched = match &self.source {
             CatalogSource::Single(client) => {
                 let cwd = self.cwd.as_deref().unwrap_or(".");
@@ -92,6 +97,7 @@ impl ModelCatalog {
         let failure = match fetched {
             Ok(reply) => match snapshot_from_reply(reply) {
                 Some(snapshot) => {
+                    let mut cache = self.cache.lock().await;
                     *cache = Some(CachedCatalog {
                         expires_at: Instant::now() + LIVE_MODELS_TTL,
                         snapshot: snapshot.clone(),
@@ -105,6 +111,7 @@ impl ModelCatalog {
             Err(err) => err,
         };
         tracing::warn!(error = %failure, "failed to fetch CodeBuddy model catalog");
+        let mut cache = self.cache.lock().await;
         if let Some(cached) = cache.as_mut() {
             cached.expires_at = Instant::now() + LIVE_MODELS_FAILURE_TTL;
             return Ok(cached.snapshot.clone());

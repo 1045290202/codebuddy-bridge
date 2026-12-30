@@ -33,6 +33,7 @@ mod imp {
     use codebuddy_bridge::unix_now;
     use codebuddy_bridge::update::{
         ReleaseInfo, current_version, download_installer, fetch_latest_release, is_newer,
+        unique_installer_path,
     };
     use codebuddy_bridge::upstream::process::resolve_codebuddy_command;
     use windows_sys::Win32::Foundation::{
@@ -44,7 +45,8 @@ mod imp {
     };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
         SetInformationJobObject, TerminateJobObject,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -86,6 +88,9 @@ mod imp {
     const CF_UNICODETEXT: u32 = 13;
     const MAX_AUTO_RESTARTS: u32 = 3;
     const RESTART_DELAY_MS: u32 = 2500;
+    /// A run must last this long before the crash counter resets, so a loop
+    /// that dies every minute still exhausts `MAX_AUTO_RESTARTS`.
+    const STABLE_RUN_SECS: u64 = 600;
     const INITIAL_UPDATE_CHECK_MS: u32 = 15_000;
     const PERIODIC_UPDATE_CHECK_MS: u32 = 24 * 3600 * 1000;
     const UPDATE_CHECK_INTERVAL_SECS: i64 = 24 * 3600;
@@ -114,6 +119,7 @@ mod imp {
         api_url: String,
         config_error: Option<String>,
         cli_status: String,
+        listen: Option<std::net::SocketAddr>,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,7 +251,15 @@ mod imp {
         if removed.is_empty() {
             return;
         }
-        match fs::write(config_path, doc.to_string()) {
+        // Write through a temp file so a crash or an interrupted write can
+        // never leave the user with a truncated configuration.
+        let tmp_path = config_path.with_extension("toml.migrating");
+        let written = fs::write(&tmp_path, doc.to_string())
+            .and_then(|()| fs::rename(&tmp_path, config_path));
+        if written.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        match written {
             Ok(()) => append_log(
                 data_dir,
                 "tray.log",
@@ -288,21 +302,42 @@ mod imp {
                 api_url: format!("http://{}/v1", cfg.server.listen),
                 config_error: None,
                 cli_status: cli_status(&cfg.codebuddy),
+                listen: Some(cfg.server.listen),
             },
             Err(err) => ConfigInfo {
                 api_url: "http://127.0.0.1:8321/v1".to_string(),
                 config_error: Some(format!("{err:#}")),
                 cli_status: "未知（配置读取失败）".to_string(),
+                listen: None,
             },
         }
     }
 
+    /// Wait until the previous bridge released the listen port; binding while
+    /// it is still shutting down would make the new process exit immediately.
+    fn wait_port_free(addr: std::net::SocketAddr, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if std::net::TcpListener::bind(addr).is_ok() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+    }
+
     fn autostart_enabled() -> bool {
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        let expected = format!("\"{}\" --autostart", exe.display());
         RegKey::predef(HKEY_CURRENT_USER)
             .open_subkey(RUN_KEY)
             .ok()
             .and_then(|key| key.get_value::<String, _>(RUN_VALUE).ok())
-            .is_some()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case(expected.trim()))
     }
 
     fn set_autostart(exe: &Path) -> std::io::Result<()> {
@@ -410,10 +445,54 @@ mod imp {
         (fallback, false)
     }
 
+    /// Number of processes still alive inside a job object.
+    fn job_process_count(job: HANDLE) -> Option<u32> {
+        let mut buf = vec![0u8; size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() + 256 * size_of::<usize>()];
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job,
+                JobObjectBasicProcessIdList,
+                buf.as_mut_ptr().cast::<c_void>(),
+                buf.len() as u32,
+                &mut returned,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let list = buf.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
+        Some(unsafe { (*list).NumberOfAssignedProcesses })
+    }
+
+    /// Block until the job is empty so a replacement process never races the
+    /// old one for the listen port or for files the installer wants to replace.
+    fn wait_job_empty(job: HANDLE, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match job_process_count(job) {
+                Some(0) => return true,
+                None => return false,
+                Some(_) => {}
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     fn stop_bridge(state: &mut TrayState) {
         if let Some(job) = state.job.take() {
             unsafe {
                 TerminateJobObject(job, 0);
+                if !wait_job_empty(job, Duration::from_secs(10)) {
+                    append_log(
+                        &state.data_dir,
+                        "tray.log",
+                        "job still had live processes 10s after termination",
+                    );
+                }
                 CloseHandle(job);
             }
         }
@@ -458,6 +537,16 @@ mod imp {
             .try_clone()
             .map_err(|e| format!("复制日志句柄失败: {e}"))?;
 
+        if let Some(addr) = state.info.listen
+            && !wait_port_free(addr, Duration::from_secs(10))
+        {
+            let message = format!("端口 {addr} 仍被占用，等待 10 秒后仍未释放，已取消启动");
+            state.status = RunStatus::Failed(message.clone());
+            tray_refresh_tip(state);
+            append_log(&state.data_dir, "tray.log", &message);
+            return Err(message);
+        }
+
         let mut cmd = Command::new(&state.bridge_exe);
         cmd.arg("--config")
             .arg(&state.config_path)
@@ -480,29 +569,52 @@ mod imp {
         let process_handle = child.as_raw_handle() as HANDLE;
 
         let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        let mut job_ready = false;
         if !job.is_null() {
             let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
             limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            unsafe {
+            let configured = unsafe {
                 SetInformationJobObject(
                     job,
                     JobObjectExtendedLimitInformation,
                     (&raw const limits).cast::<c_void>(),
                     size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            } != 0;
+            let assigned = configured
+                && unsafe { AssignProcessToJobObject(job, process_handle) } != 0;
+            job_ready = assigned;
+            if !assigned {
+                append_log(
+                    &state.data_dir,
+                    "tray.log",
+                    &format!(
+                        "job object unusable for pid={pid} (configured={configured}); refusing to leave an unkillable bridge behind"
+                    ),
                 );
-                if AssignProcessToJobObject(job, process_handle) == 0 {
-                    append_log(
-                        &state.data_dir,
-                        "tray.log",
-                        &format!("AssignProcessToJobObject failed for pid={pid}"),
-                    );
-                }
             }
         } else {
             append_log(&state.data_dir, "tray.log", "CreateJobObjectW failed");
         }
 
-        state.job = if job.is_null() { None } else { Some(job) };
+        if !job_ready {
+            if !job.is_null() {
+                unsafe { CloseHandle(job) };
+            }
+            // Without a job object the tray has no way to stop this process
+            // later, so never hand it over to the wait thread.
+            let _ = child.kill();
+            let _ = child.wait();
+            let message = format!(
+                "无法把服务进程（PID {pid}）放入作业对象，已终止启动；请检查是否有安全软件或受限的作业策略阻止进程管理"
+            );
+            state.status = RunStatus::Failed(message.clone());
+            tray_refresh_tip(state);
+            append_log(&state.data_dir, "tray.log", &message);
+            return Err(message);
+        }
+
+        state.job = Some(job);
         state.bridge_pid = Some(pid);
         state.started_at = Some(Instant::now());
         state.status = RunStatus::Running;
@@ -636,15 +748,15 @@ mod imp {
         }
     }
 
-    fn run_async<F, T>(future: F) -> T
+    fn run_async<F, T>(future: F) -> Result<T, String>
     where
         F: std::future::Future<Output = T>,
     {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .expect("failed to build tokio runtime for update task");
-        rt.block_on(future)
+            .map_err(|err| format!("failed to build tokio runtime for update task: {err}"))?;
+        Ok(rt.block_on(future))
     }
 
     fn last_auto_check_secs() -> i64 {
@@ -673,11 +785,14 @@ mod imp {
     fn spawn_update_check(hwnd: HWND, manual: bool) {
         let hwnd_addr = hwnd as usize;
         thread::spawn(move || {
-            let result = run_async(async {
+            let result = match run_async(async {
                 fetch_latest_release(Duration::from_secs(20))
                     .await
                     .map_err(|err| format!("{err:#}"))
-            });
+            }) {
+                Ok(inner) => inner,
+                Err(err) => Err(err),
+            };
             post_box(
                 hwnd_addr as HWND,
                 WM_UPDATE_CHECKED,
@@ -774,14 +889,23 @@ mod imp {
             open_url(&info.html_url);
             return;
         };
-        let safe_version: String = info
-            .version
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
-            .collect();
-        let dest = std::env::temp_dir().join(format!("CodeBuddyBridge-Setup-{safe_version}.exe"));
-        with_state(|state| {
+        // Both the menu path and the balloon-click path land here, so the guard
+        // has to live here: two concurrent downloads would write the same
+        // installer file and one of them would launch a truncated binary.
+        let claimed = with_state(|state| {
+            if state.shutting_down || state.update_activity != UpdateActivity::Idle {
+                return false;
+            }
             state.update_activity = UpdateActivity::Downloading;
+            true
+        })
+        .unwrap_or(false);
+        if !claimed {
+            return;
+        }
+        let data_dir = default_data_dir();
+        let dest = unique_installer_path(&data_dir.join("updates"), &info.version);
+        with_state(|state| {
             tray_balloon(
                 state,
                 "正在下载更新",
@@ -792,20 +916,22 @@ mod imp {
             );
         });
         append_log(
-            &default_data_dir(),
+            &data_dir,
             "tray.log",
             &format!("downloading update v{} from {url}", info.version),
         );
         let hwnd_addr = hwnd as usize;
         thread::spawn(move || {
-            let result = run_async(download_installer(&url, &dest))
-                .map(|_| dest)
-                .map_err(|err| format!("{err:#}"));
+            let result = match run_async(download_installer(&url, &dest)) {
+                Ok(Ok(())) => Ok(dest),
+                Ok(Err(err)) => Err(format!("{err:#}")),
+                Err(err) => Err(err),
+            };
             post_box(hwnd_addr as HWND, WM_UPDATE_DOWNLOADED, Box::new(result));
         });
     }
 
-    fn handle_update_checked(hwnd: HWND, finished: Box<CheckFinished>) {
+    fn handle_update_checked(hwnd: HWND, finished: CheckFinished) {
         with_state(|state| state.update_activity = UpdateActivity::Idle);
         match finished.result {
             Ok(info) if is_newer(&info.tag, current_version()) => {
@@ -887,15 +1013,23 @@ mod imp {
             "tray.log",
             &format!("launching installer {}", path.display()),
         );
+        // The installer replaces the running executables, so the bridge and its
+        // serve children have to be gone before it starts.
+        with_state(stop_bridge);
         match Command::new(&path).spawn() {
             Ok(_) => request_exit(hwnd),
-            Err(err) => show_error(
-                hwnd,
-                &format!(
-                    "安装包已下载到 {}，但启动失败：{err}\n请手动双击运行该文件完成更新。",
-                    path.display()
-                ),
-            ),
+            Err(err) => {
+                with_state(|state| {
+                    let _ = start_bridge(state, true);
+                });
+                show_error(
+                    hwnd,
+                    &format!(
+                        "安装包已下载到 {}，但启动失败：{err}\n请手动双击运行该文件完成更新。",
+                        path.display()
+                    ),
+                )
+            }
         }
     }
 
@@ -972,7 +1106,10 @@ mod imp {
             if OpenClipboard(hwnd) == 0 {
                 return false;
             }
-            EmptyClipboard();
+            if EmptyClipboard() == 0 {
+                CloseClipboard();
+                return false;
+            }
             let handle = GlobalAlloc(GMEM_MOVEABLE, bytes);
             if handle.is_null() {
                 CloseClipboard();
@@ -1152,6 +1289,10 @@ mod imp {
             }
             if let Some(job) = state.job.take() {
                 unsafe {
+                    // The bridge is gone but its `codebuddy --serve` children may
+                    // still be alive inside the job.
+                    TerminateJobObject(job, 0);
+                    wait_job_empty(job, Duration::from_secs(5));
                     CloseHandle(job);
                 }
             }
@@ -1167,7 +1308,7 @@ mod imp {
                     ran_for.as_secs()
                 ),
             );
-            if ran_for >= Duration::from_secs(60) {
+            if ran_for >= Duration::from_secs(STABLE_RUN_SECS) {
                 state.auto_restarts = 0;
             }
             state.auto_restarts += 1;
@@ -1219,7 +1360,7 @@ mod imp {
             WM_UPDATE_CHECKED => {
                 if lparam != 0 {
                     let boxed = unsafe { Box::from_raw(lparam as *mut CheckFinished) };
-                    handle_update_checked(hwnd, boxed);
+                    handle_update_checked(hwnd, *boxed);
                 }
                 0
             }
@@ -1270,7 +1411,9 @@ mod imp {
         let name = wide(MUTEX_NAME);
         let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
         if handle.is_null() {
-            return true;
+            // Refuse to start rather than silently run a second tray that
+            // fights the first one for the listen port.
+            return false;
         }
         let err = unsafe { GetLastError() };
         err != ERROR_ALREADY_EXISTS

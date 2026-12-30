@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -44,6 +45,23 @@ struct PromptInstance {
     client: Arc<AcpClient>,
     backend: Arc<CodeBuddyBackend>,
     last_used: StdMutex<Instant>,
+    /// Chat streams currently reading from this instance.
+    inflight: AtomicUsize,
+}
+
+impl PromptInstance {
+    fn is_evictable(&self) -> bool {
+        self.inflight.load(Ordering::SeqCst) == 0 && !self.backend.has_suspended_turns()
+    }
+}
+
+/// Keeps an instance alive for as long as a chat stream is reading from it.
+struct InflightGuard(Arc<PromptInstance>);
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.inflight.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Drop for PromptInstance {
@@ -149,6 +167,7 @@ impl CodeBuddyRouter {
         while map.len() >= self.inner.cfg.max_upstreams {
             let oldest = map
                 .iter()
+                .filter(|(_, instance)| instance.is_evictable())
                 .min_by_key(|(_, instance)| {
                     *instance.last_used.lock().unwrap_or_else(|e| e.into_inner())
                 })
@@ -158,7 +177,12 @@ impl CodeBuddyRouter {
                     map.remove(&oldest);
                     tracing::info!("evicted per-prompt serve instance (max_upstreams reached)");
                 }
-                None => break,
+                None => {
+                    return Err(BridgeError::UpstreamUnavailable(format!(
+                        "all {} serve instances are busy with in-flight or pending tool turns",
+                        self.inner.cfg.max_upstreams
+                    )));
+                }
             }
         }
 
@@ -211,6 +235,7 @@ impl CodeBuddyRouter {
             client,
             backend,
             last_used: StdMutex::new(Instant::now()),
+            inflight: AtomicUsize::new(0),
         });
         map.insert(key, instance.clone());
         Ok(instance)
@@ -252,6 +277,8 @@ impl AgentBackend for CodeBuddyRouter {
         Box::pin(try_stream! {
             let system_text = req.system_text.clone();
             let instance = this.acquire(&system_text).await?;
+            instance.inflight.fetch_add(1, Ordering::SeqCst);
+            let _inflight = InflightGuard(instance.clone());
             let mut stream = instance.backend.chat(req);
             while let Some(event) = stream.next().await {
                 yield event?;

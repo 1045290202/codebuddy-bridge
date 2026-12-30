@@ -35,6 +35,28 @@ struct ActiveTurns {
     focused: Option<String>,
 }
 
+struct PendingCall {
+    token: String,
+    sender: oneshot::Sender<ToolCallOutput>,
+}
+
+/// Removes a pending result entry when the MCP handler stops waiting, so an
+/// aborted `tools/call` can never leak its slot or block a later resolve.
+struct PendingGuard<'a> {
+    bridge: &'a ToolBridge,
+    id: String,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.bridge
+            .pending_results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
+}
+
 /// Removes an active-turn registration when a prompt turn stops reading events.
 pub struct ActiveTurnGuard {
     bridge: Arc<ToolBridge>,
@@ -60,7 +82,7 @@ impl Drop for ActiveTurnGuard {
 pub struct ToolBridge {
     catalogs: StdMutex<HashMap<String, Vec<ToolDefinition>>>,
     active_turns: StdMutex<HashMap<String, ActiveTurns>>,
-    pending_results: StdMutex<HashMap<String, oneshot::Sender<ToolCallOutput>>>,
+    pending_results: StdMutex<HashMap<String, PendingCall>>,
 }
 
 impl Default for ToolBridge {
@@ -87,7 +109,7 @@ impl ToolBridge {
             .insert(token.to_string(), tools);
     }
 
-    /// Drop a token's tool catalog and active turn registrations.
+    /// Drop a token's tool catalog, active turn registrations and pending results.
     pub fn unregister_catalog(&self, token: &str) {
         self.catalogs
             .lock()
@@ -97,6 +119,11 @@ impl ToolBridge {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(token);
+        // Dropping the senders unblocks any waiting MCP handler with an error.
+        self.pending_results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, call| call.token != token);
     }
 
     /// Tools exposed for an MCP token.
@@ -192,17 +219,23 @@ impl ToolBridge {
         self.pending_results
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(tool_call_id.clone(), result_tx);
+            .insert(
+                tool_call_id.clone(),
+                PendingCall {
+                    token: token.to_string(),
+                    sender: result_tx,
+                },
+            );
+        let _pending_guard = PendingGuard {
+            bridge: self,
+            id: tool_call_id.clone(),
+        };
         let call = IncomingToolCall {
             tool_call_id: tool_call_id.clone(),
             name: name.to_string(),
             arguments,
         };
         if sender.send(call).is_err() {
-            self.pending_results
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&tool_call_id);
             return Err("chat turn is no longer accepting tool calls".to_string());
         }
         match result_rx.await {
@@ -215,13 +248,13 @@ impl ToolBridge {
 
     /// Deliver an OpenAI tool result to the waiting MCP call.
     pub fn resolve_tool_result(&self, tool_call_id: &str, output: ToolCallOutput) -> bool {
-        let sender = self
+        let pending = self
             .pending_results
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(tool_call_id);
-        match sender {
-            Some(sender) => sender.send(output).is_ok(),
+        match pending {
+            Some(call) => call.sender.send(output).is_ok(),
             None => false,
         }
     }

@@ -10,6 +10,9 @@ use tokio::sync::Mutex;
 use crate::error::BridgeError;
 use crate::sse::SseParser;
 
+/// Hard ceiling for a single unary JSON-RPC call.
+const UNARY_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Model entry reported by CodeBuddy's `session/new` response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AvailableModel {
@@ -207,44 +210,77 @@ impl AcpClient {
     }
 
     /// Send a unary JSON-RPC request and wait for its result.
+    ///
+    /// Retries once on a fresh connection when the cached connection id looks
+    /// stale (serve restarted), and always gives up after `UNARY_TIMEOUT` so a
+    /// hung upstream can never wedge callers that hold locks across the call.
     pub async fn rpc_unary(&self, method: &str, params: Value) -> Result<Value, BridgeError> {
-        let conn = self.ensure_connected().await?;
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params
-        });
-        let resp = self.acp_post(&conn).json(&payload).send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await?;
-            return Err(BridgeError::UpstreamHttp {
-                status: status.as_u16(),
-                body: text,
-            });
-        }
-        let mut stream = RpcStream::new(resp);
-        loop {
-            match stream.next_json().await? {
-                Some(msg) if msg.get("id").and_then(Value::as_u64) == Some(id) => {
-                    if let Some(err) = msg.get("error") {
-                        return Err(acp_error(err));
-                    }
-                    return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
-                }
-                Some(_) => continue,
-                None => {
-                    return Err(BridgeError::Protocol(format!(
-                        "ACP {method} stream ended without a response"
-                    )));
-                }
+        match self.rpc_unary_once(method, &params).await {
+            Err(err) if err.is_connection_lost() => {
+                tracing::warn!(method, error = %err, "ACP connection looks stale, reconnecting once");
+                self.reset_connection().await;
+                self.rpc_unary_once(method, &params).await
             }
+            other => other,
         }
     }
 
+    async fn rpc_unary_once(&self, method: &str, params: &Value) -> Result<Value, BridgeError> {
+        let work = async {
+            let conn = self.ensure_connected().await?;
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let payload = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params
+            });
+            let resp = self.acp_post(&conn).json(&payload).send().await?;
+            let status = resp.status();
+            if !status.is_success() {
+                let text = resp.text().await?;
+                return Err(BridgeError::UpstreamHttp {
+                    status: status.as_u16(),
+                    body: text,
+                });
+            }
+            let mut stream = RpcStream::new(resp);
+            loop {
+                match stream.next_json().await? {
+                    Some(msg) if msg.get("id").and_then(Value::as_u64) == Some(id) => {
+                        if let Some(err) = msg.get("error") {
+                            return Err(acp_error(err));
+                        }
+                        return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+                    }
+                    Some(_) => continue,
+                    None => {
+                        return Err(BridgeError::Protocol(format!(
+                            "ACP {method} stream ended without a response"
+                        )));
+                    }
+                }
+            }
+        };
+        match tokio::time::timeout(UNARY_TIMEOUT, work).await {
+            Ok(result) => result,
+            Err(_) => Err(BridgeError::Timeout(format!(
+                "ACP {method} timed out after {}s",
+                UNARY_TIMEOUT.as_secs()
+            ))),
+        }
+    }
+
+    /// Forget the cached connection id so the next call re-initializes.
+    async fn reset_connection(&self) {
+        let mut guard = self.connection.lock().await;
+        *guard = None;
+    }
+
     /// Start a streaming JSON-RPC request; returns its id and SSE message stream.
+    ///
+    /// Never retried: a prompt that already reached the upstream must not be
+    /// replayed. A stale connection id is only dropped so the next call recovers.
     pub async fn rpc_stream(
         &self,
         method: &str,
@@ -258,14 +294,27 @@ impl AcpClient {
             "method": method,
             "params": params
         });
-        let resp = self.acp_post(&conn).json(&payload).send().await?;
+        let resp = match self.acp_post(&conn).json(&payload).send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                let err = BridgeError::Http(err);
+                if err.is_connection_lost() {
+                    self.reset_connection().await;
+                }
+                return Err(err);
+            }
+        };
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await?;
-            return Err(BridgeError::UpstreamHttp {
+            let err = BridgeError::UpstreamHttp {
                 status: status.as_u16(),
                 body: text,
-            });
+            };
+            if err.is_connection_lost() {
+                self.reset_connection().await;
+            }
+            return Err(err);
         }
         Ok((id, RpcStream::new(resp)))
     }

@@ -91,6 +91,17 @@ impl BridgeError {
             }
         })
     }
+
+    /// Whether the failure suggests a cached upstream ACP connection id is gone
+    /// and the call is worth retrying on a fresh connection.
+    pub fn is_connection_lost(&self) -> bool {
+        match self {
+            Self::UpstreamHttp { status, .. } => matches!(status, 400 | 404 | 409 | 410),
+            Self::Http(err) => err.is_connect() || err.is_request(),
+            Self::Protocol(_) => true,
+            _ => false,
+        }
+    }
 }
 
 impl IntoResponse for BridgeError {

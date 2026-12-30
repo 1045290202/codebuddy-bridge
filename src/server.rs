@@ -285,6 +285,9 @@ async fn chat_completions(
                 Some(Err(err)) => {
                     let data = err.to_json().to_string();
                     let _ = tx.send(Ok(Event::default().data(data))).await;
+                    // Clients that key off `finish_reason` would otherwise wait
+                    // for a terminator that never arrives.
+                    let _ = send_chunk(&tx, &base.finish_chunk("stop".to_string())).await;
                     let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
                     return;
                 }

@@ -17,7 +17,23 @@ use crate::upstream::acp::AcpClient;
 pub struct ManagedServe {
     child: Child,
     base_url: String,
+    /// Windows job object holding the whole process tree, so dropping the
+    /// handle kills `cmd.exe`/node descendants instead of orphaning them.
+    #[cfg(windows)]
+    job: Option<JobHandle>,
 }
+
+/// Owned job object handle.
+#[cfg(windows)]
+#[derive(Debug)]
+struct JobHandle(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: the handle is owned exclusively by this wrapper and only used for
+// TerminateJobObject/CloseHandle, which are safe to call from any thread.
+#[cfg(windows)]
+unsafe impl Send for JobHandle {}
+#[cfg(windows)]
+unsafe impl Sync for JobHandle {}
 
 impl ManagedServe {
     /// OS process ID of the managed serve process.
@@ -31,8 +47,52 @@ impl ManagedServe {
     }
 }
 
+#[cfg(windows)]
+fn attach_to_kill_on_close_job(child: &Child) -> Option<JobHandle> {
+    use std::mem::{size_of, zeroed};
+
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if job.is_null() {
+        return None;
+    }
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let configured = unsafe {
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast::<std::ffi::c_void>(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    } != 0;
+    let Some(process) = child.raw_handle() else {
+        unsafe { CloseHandle(job) };
+        return None;
+    };
+    let assigned = configured && unsafe { AssignProcessToJobObject(job, process) } != 0;
+    if !assigned {
+        unsafe { CloseHandle(job) };
+        return None;
+    }
+    Some(JobHandle(job))
+}
+
 impl Drop for ManagedServe {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(job) = self.job.take() {
+            unsafe {
+                windows_sys::Win32::System::JobObjects::TerminateJobObject(job.0, 0);
+                windows_sys::Win32::Foundation::CloseHandle(job.0);
+            }
+        }
         let _ = self.child.start_kill();
     }
 }
@@ -338,7 +398,21 @@ async fn spawn_serve_inner(
         }
         if health_client.health().await.is_ok() {
             tracing::info!(pid = child.id(), %base_url, "codebuddy --serve is ready");
-            return Ok(ManagedServe { child, base_url });
+            #[cfg(windows)]
+            let job = attach_to_kill_on_close_job(&child);
+            #[cfg(windows)]
+            if job.is_none() {
+                tracing::warn!(
+                    pid = child.id(),
+                    "could not place codebuddy --serve in a job object; its descendants may survive a restart"
+                );
+            }
+            return Ok(ManagedServe {
+                child,
+                base_url,
+                #[cfg(windows)]
+                job,
+            });
         }
         if tokio::time::Instant::now() >= deadline {
             let _ = child.start_kill();
