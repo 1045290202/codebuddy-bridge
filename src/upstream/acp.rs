@@ -111,6 +111,20 @@ impl AcpClient {
         &self.base_url
     }
 
+    /// Create a client for an independent ACP connection to the same serve.
+    /// Shares the HTTP connection pool, but gets its own `acp-connection-id`
+    /// and JSON-RPC id sequence so CodeBuddy binds a separate AcpAgent and
+    /// prompt render loop to this session only.
+    pub fn fork(&self) -> Self {
+        Self {
+            http: self.http.clone(),
+            base_url: self.base_url.clone(),
+            password: self.password.clone(),
+            connection: Mutex::new(None),
+            next_id: AtomicU64::new(1),
+        }
+    }
+
     /// Probe `GET /api/v1/health`.
     pub async fn health(&self) -> Result<Value, BridgeError> {
         let resp = self

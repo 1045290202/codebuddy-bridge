@@ -1,4 +1,11 @@
 //! CodeBuddy CLI backend built on ACP-over-HTTP sessions.
+//!
+//! A `CodeBuddyBackend` drives one CodeBuddy lane (at most one running or
+//! tool-suspended turn at a time). Every fresh CodeBuddy session is created on
+//! its own dedicated ACP connection (`AcpClient::fork`) so CodeBuddy's
+//! per-connection `AcpAgent` / prompt render loop is never shared by two
+//! sessions. `CodeBuddyRouter` pools lanes and never multiplexes concurrent or
+//! suspended sessions onto one serve.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::stream::BoxStream;
 use serde_json::{Value, json};
-use tokio::sync::{OwnedMutexGuard, RwLock, mpsc};
+use tokio::sync::{OwnedMutexGuard, mpsc};
 use tokio::time::timeout;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -28,7 +35,7 @@ pub struct CodeBuddyBackendConfig {
     pub idle_timeout: Duration,
     /// Idle TTL for pooled sessions and suspended tool turns.
     pub session_ttl: Duration,
-    /// Maximum number of pooled sessions.
+    /// Configuration compatibility field; lanes are bounded by the router.
     pub max_sessions: usize,
     /// Embed caller system text into the first user prompt. Disable when the
     /// system prompt is passed to CodeBuddy as the real system prompt.
@@ -37,23 +44,23 @@ pub struct CodeBuddyBackendConfig {
     pub mcp_base_url: String,
 }
 
-/// Chat backend that owns a pool of CodeBuddy ACP sessions.
+/// Chat backend driving one lane's current CodeBuddy session.
 #[derive(Clone)]
 pub struct CodeBuddyBackend {
     inner: Arc<Inner>,
 }
 
 struct Inner {
-    client: Arc<AcpClient>,
-    pool: SessionPool,
+    /// Current ACP client and whether it has already hosted a `session/new`.
+    current_client: StdMutex<(Arc<AcpClient>, bool)>,
+    session: StdMutex<Option<Arc<SessionEntry>>>,
     cfg: CodeBuddyBackendConfig,
     tools: Arc<ToolBridge>,
     suspended: StdMutex<SuspendedStore>,
-    /// Stable MCP token for this serve instance. Every session on the same
-    /// serve shares it, because CodeBuddy keeps a single process-wide dynamic
-    /// MCP server slot keyed by server name and replaces it when a session
-    /// registers a different URL.
     mcp_token: String,
+    turn_lock: Arc<tokio::sync::Mutex<()>>,
+    last_used: StdMutex<Instant>,
+    poisoned: AtomicBool,
 }
 
 impl Drop for Inner {
@@ -63,20 +70,22 @@ impl Drop for Inner {
 }
 
 impl CodeBuddyBackend {
-    /// Create a backend sharing the given ACP client and tool bridge.
+    /// Create a lane backend sharing the given initial ACP client and tool bridge.
     pub fn new(
         client: Arc<AcpClient>,
         tools: Arc<ToolBridge>,
         cfg: CodeBuddyBackendConfig,
     ) -> Self {
-        let pool = SessionPool::new(cfg.session_ttl, cfg.max_sessions);
         let inner = Arc::new(Inner {
-            client,
-            pool,
+            current_client: StdMutex::new((client, false)),
+            session: StdMutex::new(None),
             cfg,
             tools,
             suspended: StdMutex::new(SuspendedStore::default()),
             mcp_token: format!("serve-{}", uuid::Uuid::new_v4().simple()),
+            turn_lock: Arc::new(tokio::sync::Mutex::new(())),
+            last_used: StdMutex::new(Instant::now()),
+            poisoned: AtomicBool::new(false),
         });
         spawn_suspended_reaper(Arc::downgrade(&inner));
         Self { inner }
@@ -92,146 +101,478 @@ impl CodeBuddyBackend {
             .turns
             .is_empty()
     }
+
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.inner.poisoned.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn touch(&self) {
+        *self
+            .inner
+            .last_used
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    pub(crate) fn last_used(&self) -> Instant {
+        *self
+            .inner
+            .last_used
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn health_client(&self) -> Arc<AcpClient> {
+        self.inner
+            .current_client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .clone()
+    }
+
+    pub(crate) fn close_background(&self) {
+        let client = self.health_client();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                client.close().await;
+            });
+        }
+    }
+
+    /// Non-blocking continuation claim: succeeds only when the lane is idle,
+    /// clean, and its current session matches `req` affinity and history.
+    pub(crate) fn try_claim_continuation(
+        &self,
+        req: &ChatRequest,
+    ) -> Option<(Arc<SessionEntry>, OwnedMutexGuard<()>)> {
+        if req.tool_results.is_empty() {
+            return None;
+        }
+        let guard = self.inner.turn_lock.clone().try_lock_owned().ok()?;
+        if self.has_suspended_turns() {
+            return None;
+        }
+        let entry = self
+            .inner
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        if !self.session_matches(&entry, req) {
+            return None;
+        }
+        self.touch();
+        Some((entry, guard))
+    }
+
+    fn session_matches(&self, entry: &SessionEntry, req: &ChatRequest) -> bool {
+        entry.model == req.model
+            && entry.system_text == req.system_text
+            && entry.tools_fingerprint == req.tools_fingerprint
+            && entry.client_key == req.client_key
+            && {
+                let history = entry.history.lock().unwrap_or_else(|e| e.into_inner());
+                history.as_slice() == req.messages_before.as_slice()
+                    || history_matches(&history, &req.messages_before)
+            }
+    }
+
+    /// Non-blocking fresh-session claim on an idle lane with no pending tools.
+    pub(crate) fn try_claim_fresh(&self) -> Option<OwnedMutexGuard<()>> {
+        let guard = self.inner.turn_lock.clone().try_lock_owned().ok()?;
+        if self.has_suspended_turns() {
+            return None;
+        }
+        Some(guard)
+    }
+
+    /// Claim the lane lock for lane retirement; never disturbs suspended turns.
+    pub(crate) fn try_lock_clean_idle(&self) -> Option<OwnedMutexGuard<()>> {
+        self.try_claim_fresh()
+    }
+
+    pub(crate) fn try_take_suspended(&self, req: &ChatRequest) -> Option<Box<SuspendedTurn>> {
+        self.inner.find_and_take_suspended(req).map(Box::new)
+    }
+
+    async fn prepare_fresh(
+        &self,
+        req: &ChatRequest,
+    ) -> Result<(Arc<SessionEntry>, Vec<Value>), BridgeError> {
+        self.inner
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let idle = self.inner.cfg.idle_timeout;
+        let entry = match within_idle(idle, "session preparation", self.create_session(req)).await {
+            Ok(entry) => entry,
+            Err(err) => {
+                self.inner.poisoned.store(true, Ordering::SeqCst);
+                return Err(err);
+            }
+        };
+        *self.inner.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(entry.clone());
+        Ok((
+            entry,
+            build_fresh_blocks(req, self.inner.cfg.embed_system_prompt),
+        ))
+    }
+
+    async fn create_session(&self, req: &ChatRequest) -> Result<Arc<SessionEntry>, BridgeError> {
+        let mut mcp_token = None;
+        let mut mcp_servers = Vec::new();
+        if !req.tools.is_empty() {
+            let base = self.inner.cfg.mcp_base_url.trim().trim_end_matches('/');
+            if base.is_empty() {
+                return Err(BridgeError::Config(
+                    "mcp_base_url is required to expose tools".to_string(),
+                ));
+            }
+            let token = self.inner.mcp_token.clone();
+            self.inner.tools.register_catalog(&token, req.tools.clone());
+            mcp_servers.push(json!({
+                "type": "http",
+                "name": "bridge",
+                "url": format!("{base}/mcp/{token}"),
+                "headers": []
+            }));
+            mcp_token = Some(token);
+        }
+
+        // Reuse the lane's initial client for its first session. Any later
+        // session on this serve uses a brand-new ACP connection so CodeBuddy
+        // starts a fresh AcpAgent and prompt render loop bound to that session.
+        let (client, is_new) = {
+            let mut slot = self
+                .inner
+                .current_client
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !slot.1 {
+                slot.1 = true;
+                (slot.0.clone(), false)
+            } else {
+                (Arc::new(slot.0.fork()), true)
+            }
+        };
+        if is_new {
+            client.ensure_connected().await?;
+            let old = {
+                let mut slot = self
+                    .inner
+                    .current_client
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                std::mem::replace(&mut *slot, (client.clone(), true)).0
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(5), old.close()).await;
+        }
+
+        let result = client
+            .rpc_unary(
+                "session/new",
+                json!({ "cwd": self.inner.cfg.cwd, "mcpServers": mcp_servers }),
+            )
+            .await?;
+        let session_id = result
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                BridgeError::Protocol(format!("session/new response missing sessionId: {result}"))
+            })?
+            .to_string();
+        let current_model = result
+            .pointer("/models/currentModelId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !req.model.is_empty() && current_model != req.model {
+            match client
+                .rpc_unary(
+                    "session/set_model",
+                    json!({ "sessionId": session_id, "modelId": req.model }),
+                )
+                .await
+            {
+                Ok(_) => {}
+                Err(BridgeError::Acp {
+                    code: -32602,
+                    message,
+                }) => {
+                    return Err(BridgeError::InvalidRequest(format!(
+                        "unsupported model `{}`: {message}",
+                        req.model
+                    )));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        tracing::debug!(
+            session_id = %session_id,
+            model = %req.model,
+            tools = req.tools.len(),
+            "created CodeBuddy session on dedicated ACP connection"
+        );
+        Ok(Arc::new(SessionEntry {
+            session_id,
+            model: req.model.clone(),
+            system_text: req.system_text.clone(),
+            client_key: req.client_key.clone(),
+            tools_fingerprint: req.tools_fingerprint.clone(),
+            client,
+            mcp_token,
+            history: StdMutex::new(req.messages_before.clone()),
+        }))
+    }
+
+    async fn run_lane_work(
+        &self,
+        req: ChatRequest,
+        work: LaneWork,
+        out: mpsc::Sender<Result<AgentEvent, BridgeError>>,
+    ) -> Result<(), BridgeError> {
+        match work {
+            LaneWork::Continue { session, guard } => {
+                self.start_turn_with(
+                    &req,
+                    session,
+                    guard,
+                    build_continuation_blocks(&req),
+                    false,
+                    out,
+                )
+                .await
+            }
+            LaneWork::Fresh { guard } => {
+                let (entry, blocks) = self.prepare_fresh(&req).await?;
+                self.start_turn_with(&req, entry, guard, blocks, true, out)
+                    .await
+            }
+            LaneWork::Resume(turn) => self.resume_turn(req, *turn, out).await,
+        }
+    }
+
+    /// Direct single-lane execution (external unmanaged serve fallback).
+    /// Queues on the lane lock up to `idle_timeout` rather than blocking forever
+    /// and reclaims an abandoned suspended turn on this sole lane if needed.
+    async fn run_direct(
+        &self,
+        req: ChatRequest,
+        out: mpsc::Sender<Result<AgentEvent, BridgeError>>,
+    ) -> Result<(), BridgeError> {
+        self.inner.poisoned.store(false, Ordering::SeqCst);
+        if let Some(turn) = self.inner.find_and_take_suspended(&req) {
+            return self.resume_turn(req, turn, out).await;
+        }
+        if let Some((entry, guard)) = self.try_claim_continuation(&req) {
+            return self
+                .start_turn_with(
+                    &req,
+                    entry,
+                    guard,
+                    build_continuation_blocks(&req),
+                    false,
+                    out,
+                )
+                .await;
+        }
+        if self.has_suspended_turns() {
+            self.inner
+                .cancel_suspended_turns("reclaim single lane")
+                .await;
+            self.inner.poisoned.store(false, Ordering::SeqCst);
+        }
+        let guard = self.acquire_turn_lock("lane turn queue").await?;
+        if self.has_suspended_turns() {
+            drop(guard);
+            self.inner
+                .cancel_suspended_turns("reclaim single lane")
+                .await;
+            self.inner.poisoned.store(false, Ordering::SeqCst);
+            let guard = self.acquire_turn_lock("lane turn queue").await?;
+            return self.fresh_or_continuing(&req, guard, out).await;
+        }
+        self.fresh_or_continuing(&req, guard, out).await
+    }
+
+    async fn acquire_turn_lock(&self, what: &str) -> Result<OwnedMutexGuard<()>, BridgeError> {
+        let idle = self.inner.cfg.idle_timeout;
+        match timeout(idle, self.inner.turn_lock.clone().lock_owned()).await {
+            Ok(guard) => Ok(guard),
+            Err(_) => Err(BridgeError::Timeout(format!(
+                "{what} timed out after {}s",
+                idle.as_secs()
+            ))),
+        }
+    }
+
+    async fn fresh_or_continuing(
+        &self,
+        req: &ChatRequest,
+        guard: OwnedMutexGuard<()>,
+        out: mpsc::Sender<Result<AgentEvent, BridgeError>>,
+    ) -> Result<(), BridgeError> {
+        if req.tool_results.is_empty() {
+            let entry = self
+                .inner
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(entry) = entry
+                && self.session_matches(&entry, req)
+            {
+                return self
+                    .start_turn_with(
+                        req,
+                        entry,
+                        guard,
+                        build_continuation_blocks(req),
+                        false,
+                        out,
+                    )
+                    .await;
+            }
+        }
+        let (entry, blocks) = self.prepare_fresh(req).await?;
+        self.start_turn_with(req, entry, guard, blocks, true, out)
+            .await
+    }
+
+    async fn start_turn_with(
+        &self,
+        req: &ChatRequest,
+        entry: Arc<SessionEntry>,
+        guard: OwnedMutexGuard<()>,
+        prompt_blocks: Vec<Value>,
+        fresh: bool,
+        out: mpsc::Sender<Result<AgentEvent, BridgeError>>,
+    ) -> Result<(), BridgeError> {
+        let session_id = entry.session_id.clone();
+        tracing::debug!(session_id = %session_id, model = %req.model, fresh, "starting prompt");
+        let cleanup = TurnGuard::new(&self.inner, entry.clone());
+        let (rpc_id, rpc) = within_idle(
+            self.inner.cfg.idle_timeout,
+            "upstream prompt acceptance",
+            entry.client.rpc_stream(
+                "session/prompt",
+                json!({ "sessionId": session_id, "prompt": prompt_blocks }),
+            ),
+        )
+        .await?;
+        send_event(&out, AgentEvent::Started).await?;
+        self.drive_turn(
+            req,
+            TurnState {
+                entry,
+                rpc_id,
+                rpc,
+                turn_lock: guard,
+                cleanup,
+            },
+            out,
+        )
+        .await
+    }
+
+    async fn resume_turn(
+        &self,
+        req: ChatRequest,
+        turn: SuspendedTurn,
+        out: mpsc::Sender<Result<AgentEvent, BridgeError>>,
+    ) -> Result<(), BridgeError> {
+        let SuspendedTurn {
+            entry,
+            rpc_id,
+            rpc,
+            turn_lock,
+            cleanup,
+            ..
+        } = turn;
+        let last_result = req.tool_results.len().saturating_sub(1);
+        let mut all_resolved = true;
+        for (index, result) in req.tool_results.iter().enumerate() {
+            let is_last = index == last_result;
+            let mut images = result.images.clone();
+            if is_last {
+                images.extend(req.images.iter().cloned());
+            }
+            let output = ToolCallOutput {
+                text: result.text.clone(),
+                images,
+            };
+            if !self
+                .inner
+                .tools
+                .resolve_tool_result(&result.tool_call_id, output)
+            {
+                all_resolved = false;
+            }
+        }
+        if !all_resolved {
+            self.inner.tools.cancel_pending(
+                &req.tool_results
+                    .iter()
+                    .map(|r| r.tool_call_id.clone())
+                    .collect::<Vec<_>>(),
+            );
+            return Err(BridgeError::InvalidRequest(
+                "tool result does not match a waiting tool call".to_string(),
+            ));
+        }
+        tracing::debug!(session_id = %entry.session_id, model = %req.model, "resuming prompt after tool results");
+        send_event(&out, AgentEvent::Started).await?;
+        self.drive_turn(
+            &req,
+            TurnState {
+                entry,
+                rpc_id,
+                rpc,
+                turn_lock,
+                cleanup,
+            },
+            out,
+        )
+        .await
+    }
 }
 
-struct SessionEntry {
+pub(crate) struct SessionEntry {
     session_id: String,
     model: String,
     system_text: String,
     client_key: String,
     tools_fingerprint: String,
+    client: Arc<AcpClient>,
     mcp_token: Option<String>,
-    history: RwLock<Vec<ChatTurn>>,
-    turn_lock: Arc<tokio::sync::Mutex<()>>,
-    suspended: AtomicBool,
-    /// A turn currently owns this session; TTL pruning and eviction skip it.
-    busy: AtomicBool,
-    last_used: StdMutex<Instant>,
+    history: StdMutex<Vec<ChatTurn>>,
 }
 
-struct SessionPool {
-    sessions: StdMutex<HashMap<String, Arc<SessionEntry>>>,
-    ttl: Duration,
-    max_sessions: usize,
-}
-
-impl SessionPool {
-    fn new(ttl: Duration, max_sessions: usize) -> Self {
-        Self {
-            sessions: StdMutex::new(HashMap::new()),
-            ttl,
-            max_sessions,
-        }
-    }
-
-    fn prune(&self, map: &mut HashMap<String, Arc<SessionEntry>>) {
-        let now = Instant::now();
-        map.retain(|_, entry| {
-            if entry.busy.load(Ordering::SeqCst) {
-                return true;
-            }
-            let last = *entry.last_used.lock().unwrap_or_else(|e| e.into_inner());
-            now.saturating_duration_since(last) < self.ttl
-        });
-    }
-
-    async fn find(
-        &self,
-        model: &str,
-        system_text: &str,
-        client_key: &str,
-        tools_fingerprint: &str,
-        history: &[ChatTurn],
-    ) -> Option<Arc<SessionEntry>> {
-        let candidates: Vec<Arc<SessionEntry>> = {
-            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            self.prune(&mut map);
-            map.values()
-                .filter(|entry| {
-                    entry.model == model
-                        && entry.system_text == system_text
-                        && entry.client_key == client_key
-                        && entry.tools_fingerprint == tools_fingerprint
-                        && !entry.suspended.load(Ordering::SeqCst)
-                })
-                .cloned()
-                .collect()
-        };
-        let mut best: Option<(bool, Instant, Arc<SessionEntry>)> = None;
-        for entry in candidates {
-            let history_guard = entry.history.read().await;
-            let exact = history_guard.as_slice() == history;
-            let compatible = exact || history_matches(&history_guard, history);
-            drop(history_guard);
-            if !compatible {
-                continue;
-            }
-            let last_used = *entry.last_used.lock().unwrap_or_else(|e| e.into_inner());
-            let better = match &best {
-                None => true,
-                Some((prev_exact, prev_time, _)) => {
-                    (exact && !*prev_exact) || (exact == *prev_exact && last_used > *prev_time)
-                }
-            };
-            if better {
-                best = Some((exact, last_used, entry));
-            }
-        }
-        best.map(|(exact, _, entry)| {
-            if !exact {
-                tracing::debug!(
-                    session_id = %entry.session_id,
-                    "reusing session with drifted history (tolerant match)"
-                );
-            }
-            entry
-        })
-    }
-
-    fn insert(&self, entry: Arc<SessionEntry>) {
-        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        self.prune(&mut map);
-        while map.len() >= self.max_sessions {
-            let oldest = map
-                .iter()
-                .filter(|(_, entry)| !entry.busy.load(Ordering::SeqCst))
-                .min_by_key(|(_, entry)| *entry.last_used.lock().unwrap_or_else(|e| e.into_inner()))
-                .map(|(id, _)| id.clone());
-            match oldest {
-                Some(id) => {
-                    map.remove(&id);
-                }
-                None => break,
-            }
-        }
-        map.insert(entry.session_id.clone(), entry);
-    }
-
-    fn remove(&self, session_id: &str) {
-        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(session_id);
-    }
-}
-
-struct Prepared {
-    entry: Arc<SessionEntry>,
-    guard: OwnedMutexGuard<()>,
-    prompt_blocks: Vec<Value>,
-    fresh: bool,
+/// Unit of work for a claimed lane; each variant carries the lane turn guard
+/// so lane ownership is continuous from claim through completion/suspension.
+pub(crate) enum LaneWork {
+    Continue {
+        session: Arc<SessionEntry>,
+        guard: OwnedMutexGuard<()>,
+    },
+    Fresh {
+        guard: OwnedMutexGuard<()>,
+    },
+    Resume(Box<SuspendedTurn>),
 }
 
 /// Cleans up a session when a turn ends abnormally or its stream is dropped.
 struct TurnGuard {
-    inner: Arc<Inner>,
+    inner: Weak<Inner>,
     entry: Arc<SessionEntry>,
     finished: bool,
 }
 
 impl TurnGuard {
-    fn new(inner: Arc<Inner>, entry: Arc<SessionEntry>) -> Self {
-        entry.busy.store(true, Ordering::SeqCst);
+    fn new(inner: &Arc<Inner>, entry: Arc<SessionEntry>) -> Self {
         Self {
-            inner,
+            inner: Arc::downgrade(inner),
             entry,
             finished: false,
         }
@@ -239,22 +580,29 @@ impl TurnGuard {
 
     fn disarm(&mut self) {
         self.finished = true;
-        self.entry.busy.store(false, Ordering::SeqCst);
     }
 }
 
 impl Drop for TurnGuard {
     fn drop(&mut self) {
-        self.entry.busy.store(false, Ordering::SeqCst);
         if self.finished {
             return;
         }
+        if let Some(inner) = self.inner.upgrade() {
+            inner.poisoned.store(true, Ordering::SeqCst);
+            let mut slot = inner.session.lock().unwrap_or_else(|e| e.into_inner());
+            if slot
+                .as_ref()
+                .is_some_and(|s| s.session_id == self.entry.session_id)
+            {
+                *slot = None;
+            }
+        }
         let session_id = self.entry.session_id.clone();
-        self.inner.pool.remove(&session_id);
+        let client = self.entry.client.clone();
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let client = self.inner.client.clone();
         handle.spawn(async move {
             if let Err(err) = client
                 .notify("session/cancel", json!({ "sessionId": session_id }))
@@ -273,14 +621,14 @@ struct SuspendedStore {
 }
 
 /// A CodeBuddy prompt paused on MCP tool call(s), waiting for OpenAI tool results.
-struct SuspendedTurn {
+/// Holds the lane `turn_lock` so the lane cannot be claimed while suspended.
+/// Fields drop `cleanup` last so lane session cleanup runs while still locked.
+pub(crate) struct SuspendedTurn {
     entry: Arc<SessionEntry>,
-    _turn_lock: OwnedMutexGuard<()>,
     rpc_id: u64,
     rpc: RpcStream,
+    turn_lock: OwnedMutexGuard<()>,
     tool_call_ids: Vec<String>,
-    /// Message history a genuine continuation places right before its trailing
-    /// tool results (`all_turns` at prompt start plus the tool-calling assistant turn).
     expected_before: Vec<ChatTurn>,
     last_used: Instant,
     cleanup: TurnGuard,
@@ -289,15 +637,14 @@ struct SuspendedTurn {
 /// Active state while reading one CodeBuddy prompt stream.
 struct TurnState {
     entry: Arc<SessionEntry>,
-    turn_lock: OwnedMutexGuard<()>,
     rpc_id: u64,
     rpc: RpcStream,
+    turn_lock: OwnedMutexGuard<()>,
     cleanup: TurnGuard,
 }
 
 impl Inner {
     fn insert_suspended(&self, turn_id: &str, turn: SuspendedTurn, call_ids: &[String]) {
-        turn.entry.suspended.store(true, Ordering::SeqCst);
         let mut store = self.suspended.lock().unwrap_or_else(|e| e.into_inner());
         for call_id in call_ids {
             store
@@ -312,7 +659,6 @@ impl Inner {
             let mut store = self.suspended.lock().unwrap_or_else(|e| e.into_inner());
             let removed = store.turns.remove(turn_id);
             if let Some(turn) = &removed {
-                turn.entry.suspended.store(false, Ordering::SeqCst);
                 for call_id in &turn.tool_call_ids {
                     store.by_tool_call.remove(call_id);
                 }
@@ -325,8 +671,6 @@ impl Inner {
     /// Atomically remove and return the suspended turn only when `req` is a true
     /// continuation of it: pure trailing tool results with exact tool call IDs,
     /// matching model/tooling affinity and unchanged history before the results.
-    /// Returns `None` without mutating state when the request is instead new or
-    /// rewritten context (e.g. post-compaction replay, fork or retry).
     fn find_and_take_suspended(&self, req: &ChatRequest) -> Option<SuspendedTurn> {
         if req.tool_results.is_empty() {
             return None;
@@ -351,6 +695,7 @@ impl Inner {
             let turn = store.turns.get(&turn_id)?;
             if turn.tool_call_ids.len() != tool_call_ids.len()
                 || turn.entry.model != req.model
+                || turn.entry.system_text != req.system_text
                 || turn.entry.tools_fingerprint != req.tools_fingerprint
                 || turn.entry.client_key != req.client_key
             {
@@ -369,7 +714,6 @@ impl Inner {
             }
         }
         let turn = store.turns.remove(&turn_id)?;
-        turn.entry.suspended.store(false, Ordering::SeqCst);
         for call_id in &turn.tool_call_ids {
             store.by_tool_call.remove(call_id);
         }
@@ -390,7 +734,6 @@ impl Inner {
             let mut removed = Vec::new();
             for id in ids {
                 if let Some(turn) = store.turns.remove(&id) {
-                    turn.entry.suspended.store(false, Ordering::SeqCst);
                     for call_id in &turn.tool_call_ids {
                         store.by_tool_call.remove(call_id);
                     }
@@ -410,12 +753,10 @@ impl Inner {
         }
     }
 
-    /// Drop every suspended tool turn on this backend and cancel their
-    /// sessions. CodeBuddy serve runs one prompt at a time per process and
-    /// can leave a parked prompt queue stuck after an abnormal prompt exit, so
-    /// abandoned suspended turns are cancelled before starting a fresh one.
+    /// Cancel every suspended tool turn parked on this lane and wait for the
+    /// upstream cancel notifications so a reclaimed lane starts clean.
     async fn cancel_suspended_turns(&self, reason: &'static str) -> usize {
-        let removed: Vec<SuspendedTurn> = {
+        let mut removed: Vec<SuspendedTurn> = {
             let mut store = self.suspended.lock().unwrap_or_else(|e| e.into_inner());
             store.by_tool_call.clear();
             store.turns.drain().map(|(_, turn)| turn).collect()
@@ -424,17 +765,30 @@ impl Inner {
         if count == 0 {
             return 0;
         }
-        for turn in &removed {
-            turn.entry.suspended.store(false, Ordering::SeqCst);
+        let notifications: Vec<_> = removed
+            .iter()
+            .map(|turn| {
+                let params = json!({ "sessionId": turn.entry.session_id });
+                async move {
+                    let _ = timeout(
+                        Duration::from_secs(5),
+                        turn.entry.client.notify("session/cancel", params),
+                    )
+                    .await;
+                }
+            })
+            .collect();
+        futures_util::future::join_all(notifications).await;
+        for turn in &mut removed {
             self.tools.cancel_pending(&turn.tool_call_ids);
-        }
-        for turn in &removed {
-            let params = json!({ "sessionId": turn.entry.session_id });
-            let _ = timeout(
-                Duration::from_secs(5),
-                self.client.notify("session/cancel", params),
-            )
-            .await;
+            turn.cleanup.disarm();
+            let mut slot = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            if slot
+                .as_ref()
+                .is_some_and(|s| s.session_id == turn.entry.session_id)
+            {
+                *slot = None;
+            }
         }
         tracing::info!(turns = count, reason, "cancelled suspended tool turns");
         drop(removed);
@@ -460,283 +814,18 @@ fn spawn_suspended_reaper(weak: Weak<Inner>) {
 }
 
 impl CodeBuddyBackend {
-    async fn prepare(&self, req: &ChatRequest) -> Result<Prepared, BridgeError> {
-        // Reusing a pooled session only sends `last_user`; requests carrying
-        // unresumed tool results must take the fresh path so tool results are rendered.
-        for _ in 0..2 {
-            if req.tool_results.is_empty()
-                && let Some(entry) = self
-                    .inner
-                    .pool
-                    .find(
-                        &req.model,
-                        &req.system_text,
-                        &req.client_key,
-                        &req.tools_fingerprint,
-                        &req.messages_before,
-                    )
-                    .await
-            {
-                let guard = entry.turn_lock.clone().lock_owned().await;
-                let still_matches = {
-                    let history = entry.history.read().await;
-                    history.as_slice() == req.messages_before.as_slice()
-                        || history_matches(&history, &req.messages_before)
-                };
-                if still_matches {
-                    return Ok(Prepared {
-                        entry,
-                        guard,
-                        prompt_blocks: build_continuation_blocks(req),
-                        fresh: false,
-                    });
-                }
-            }
-        }
-
-        self.inner.cancel_suspended_turns("new session").await;
-        let idle = self.inner.cfg.idle_timeout;
-        let entry = within_idle(idle, "session preparation", self.create_session(req)).await?;
-        let guard = entry.turn_lock.clone().lock_owned().await;
-        self.inner.pool.insert(entry.clone());
-        Ok(Prepared {
-            entry,
-            guard,
-            prompt_blocks: build_fresh_blocks(req, self.inner.cfg.embed_system_prompt),
-            fresh: true,
-        })
-    }
-
-    async fn create_session(&self, req: &ChatRequest) -> Result<Arc<SessionEntry>, BridgeError> {
-        let mut mcp_token = None;
-        let mut mcp_servers = Vec::new();
-        if !req.tools.is_empty() {
-            let base = self.inner.cfg.mcp_base_url.trim().trim_end_matches('/');
-            if base.is_empty() {
-                return Err(BridgeError::Config(
-                    "mcp_base_url is required to expose tools".to_string(),
-                ));
-            }
-            let token = self.inner.mcp_token.clone();
-            self.inner.tools.register_catalog(&token, req.tools.clone());
-            mcp_servers.push(json!({
-                "type": "http",
-                "name": "bridge",
-                "url": format!("{base}/mcp/{token}"),
-                "headers": []
-            }));
-            mcp_token = Some(token);
-        }
-
-        let outcome: Result<Arc<SessionEntry>, BridgeError> = async {
-            let result = self
-                .inner
-                .client
-                .rpc_unary(
-                    "session/new",
-                    json!({ "cwd": self.inner.cfg.cwd, "mcpServers": mcp_servers }),
-                )
-                .await?;
-            let session_id = result
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    BridgeError::Protocol(format!(
-                        "session/new response missing sessionId: {result}"
-                    ))
-                })?
-                .to_string();
-            let current_model = result
-                .pointer("/models/currentModelId")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if !req.model.is_empty() && current_model != req.model {
-                let switched = self
-                    .inner
-                    .client
-                    .rpc_unary(
-                        "session/set_model",
-                        json!({ "sessionId": session_id, "modelId": req.model }),
-                    )
-                    .await;
-                match switched {
-                    Ok(_) => {}
-                    Err(BridgeError::Acp {
-                        code: -32602,
-                        message,
-                    }) => {
-                        return Err(BridgeError::InvalidRequest(format!(
-                            "unsupported model `{}`: {message}",
-                            req.model
-                        )));
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-            tracing::debug!(
-                session_id = %session_id,
-                model = %req.model,
-                tools = req.tools.len(),
-                tool_names = ?req.tools.iter().map(|tool| tool.function.name.as_str()).collect::<Vec<_>>(),
-                "created CodeBuddy session"
-            );
-            Ok(Arc::new(SessionEntry {
-                session_id,
-                model: req.model.clone(),
-                system_text: req.system_text.clone(),
-                client_key: req.client_key.clone(),
-                tools_fingerprint: req.tools_fingerprint.clone(),
-                mcp_token: mcp_token.clone(),
-                history: RwLock::new(req.messages_before.clone()),
-                turn_lock: Arc::new(tokio::sync::Mutex::new(())),
-                suspended: AtomicBool::new(false),
-                busy: AtomicBool::new(false),
-                last_used: StdMutex::new(Instant::now()),
-            }))
-        }
-        .await;
-        outcome
-    }
-}
-
-enum DriveStep {
-    Upstream(Result<Option<Value>, BridgeError>),
-    Tool(IncomingToolCall),
-}
-
-impl CodeBuddyBackend {
-    async fn run_request(
-        &self,
-        req: ChatRequest,
-        out: mpsc::Sender<Result<AgentEvent, BridgeError>>,
-    ) -> Result<(), BridgeError> {
-        if let Some(turn) = self.inner.find_and_take_suspended(&req) {
-            self.resume_turn(req, turn, out).await
-        } else {
-            self.start_turn(req, out).await
-        }
-    }
-
-    async fn start_turn(
-        &self,
-        req: ChatRequest,
-        out: mpsc::Sender<Result<AgentEvent, BridgeError>>,
-    ) -> Result<(), BridgeError> {
-        let idle = self.inner.cfg.idle_timeout;
-        // Queueing behind another turn on the same session is deliberately not
-        // bounded by the idle timeout: waiting is not an upstream stall.
-        let prepared = self.prepare(&req).await?;
-        let Prepared {
-            entry,
-            guard,
-            prompt_blocks,
-            fresh,
-        } = prepared;
-        let session_id = entry.session_id.clone();
-        tracing::debug!(
-            session_id = %session_id,
-            model = %req.model,
-            fresh,
-            "starting prompt"
-        );
-        let cleanup = TurnGuard::new(self.inner.clone(), entry.clone());
-        let (rpc_id, rpc) = within_idle(
-            idle,
-            "upstream prompt acceptance",
-            self.inner.client.rpc_stream(
-                "session/prompt",
-                json!({ "sessionId": session_id, "prompt": prompt_blocks }),
-            ),
-        )
-        .await?;
-        send_event(&out, AgentEvent::Started).await?;
-        self.drive_turn(
-            &req,
-            TurnState {
-                entry,
-                turn_lock: guard,
-                rpc_id,
-                rpc,
-                cleanup,
-            },
-            out,
-        )
-        .await
-    }
-
-    async fn resume_turn(
-        &self,
-        req: ChatRequest,
-        turn: SuspendedTurn,
-        out: mpsc::Sender<Result<AgentEvent, BridgeError>>,
-    ) -> Result<(), BridgeError> {
-        let SuspendedTurn {
-            entry,
-            _turn_lock: turn_lock,
-            rpc_id,
-            rpc,
-            tool_call_ids,
-            expected_before: _,
-            last_used: _,
-            cleanup,
-        } = turn;
-        let last_result = req.tool_results.len().saturating_sub(1);
-        let mut all_resolved = true;
-        for (index, result) in req.tool_results.iter().enumerate() {
-            let is_last = index == last_result;
-            let mut images = result.images.clone();
-            if is_last {
-                images.extend(req.images.iter().cloned());
-            }
-            let output = ToolCallOutput {
-                text: result.text.clone(),
-                images,
-            };
-            if !self
-                .inner
-                .tools
-                .resolve_tool_result(&result.tool_call_id, output)
-            {
-                all_resolved = false;
-            }
-        }
-        if !all_resolved {
-            self.inner.tools.cancel_pending(&tool_call_ids);
-            return Err(BridgeError::InvalidRequest(
-                "tool result does not match a waiting tool call".to_string(),
-            ));
-        }
-        tracing::debug!(
-            session_id = %entry.session_id,
-            model = %req.model,
-            "resuming prompt after tool results"
-        );
-        send_event(&out, AgentEvent::Started).await?;
-        self.drive_turn(
-            &req,
-            TurnState {
-                entry,
-                turn_lock,
-                rpc_id,
-                rpc,
-                cleanup,
-            },
-            out,
-        )
-        .await
-    }
-
     async fn drive_turn(
         &self,
         req: &ChatRequest,
         turn: TurnState,
         out: mpsc::Sender<Result<AgentEvent, BridgeError>>,
     ) -> Result<(), BridgeError> {
+        // Bind `cleanup` last so on early return Drop runs cleanup before releasing turn_lock.
         let TurnState {
             entry,
-            turn_lock,
             rpc_id,
             mut rpc,
+            turn_lock,
             mut cleanup,
         } = turn;
         let inner = &self.inner;
@@ -812,9 +901,9 @@ impl CodeBuddyBackend {
                     });
                     let suspended = SuspendedTurn {
                         entry: entry.clone(),
-                        _turn_lock: turn_lock,
                         rpc_id,
                         rpc,
+                        turn_lock,
                         tool_call_ids: call_ids.clone(),
                         expected_before,
                         last_used: Instant::now(),
@@ -857,6 +946,13 @@ impl CodeBuddyBackend {
 
             if let Some(method) = msg.get("method").and_then(Value::as_str) {
                 if method == "session/update" {
+                    if msg
+                        .pointer("/params/sessionId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|sid| sid != session_id)
+                    {
+                        continue;
+                    }
                     if let Some(update) = msg.pointer("/params/update") {
                         let kind = update
                             .get("sessionUpdate")
@@ -903,7 +999,7 @@ impl CodeBuddyBackend {
                                     interruption_id = %interruption_id,
                                     "denying tool permission request"
                                 );
-                                let client = inner.client.clone();
+                                let client = entry.client.clone();
                                 let sid = session_id.clone();
                                 tokio::spawn(async move {
                                     let params = json!({
@@ -987,7 +1083,7 @@ impl CodeBuddyBackend {
         }
 
         {
-            let mut history = entry.history.write().await;
+            let mut history = entry.history.lock().unwrap_or_else(|e| e.into_inner());
             let mut new_history = req.all_turns.clone();
             if !text.is_empty() {
                 new_history.push(ChatTurn {
@@ -998,7 +1094,9 @@ impl CodeBuddyBackend {
                 });
             }
             *history = new_history;
-            *entry.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+            drop(history);
+            *inner.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+            inner.poisoned.store(false, Ordering::SeqCst);
         }
         cleanup.disarm();
 
@@ -1018,15 +1116,44 @@ impl CodeBuddyBackend {
 
 impl AgentBackend for CodeBuddyBackend {
     fn chat(&self, req: ChatRequest) -> BoxStream<'static, Result<AgentEvent, BridgeError>> {
+        self.run_direct_stream(req)
+    }
+}
+
+impl CodeBuddyBackend {
+    pub(crate) fn run_direct_stream(
+        &self,
+        req: ChatRequest,
+    ) -> BoxStream<'static, Result<AgentEvent, BridgeError>> {
         let (tx, rx) = mpsc::channel::<Result<AgentEvent, BridgeError>>(64);
         let this = self.clone();
         tokio::spawn(async move {
-            if let Err(err) = this.run_request(req, tx.clone()).await {
+            if let Err(err) = this.run_direct(req, tx.clone()).await {
                 let _ = tx.send(Err(err)).await;
             }
         });
         Box::pin(ReceiverStream::new(rx))
     }
+
+    pub(crate) fn lane_work_stream(
+        &self,
+        req: ChatRequest,
+        work: LaneWork,
+    ) -> BoxStream<'static, Result<AgentEvent, BridgeError>> {
+        let (tx, rx) = mpsc::channel::<Result<AgentEvent, BridgeError>>(64);
+        let this = self.clone();
+        tokio::spawn(async move {
+            if let Err(err) = this.run_lane_work(req, work, tx.clone()).await {
+                let _ = tx.send(Err(err)).await;
+            }
+        });
+        Box::pin(ReceiverStream::new(rx))
+    }
+}
+
+enum DriveStep {
+    Upstream(Result<Option<Value>, BridgeError>),
+    Tool(IncomingToolCall),
 }
 
 fn map_timeout<T>(
@@ -1042,7 +1169,7 @@ fn map_timeout<T>(
     }
 }
 
-async fn within_idle<T>(
+pub(crate) async fn within_idle<T>(
     idle: Duration,
     what: &'static str,
     future: impl std::future::Future<Output = Result<T, BridgeError>>,

@@ -32,6 +32,7 @@ struct MockState {
     last_mcp_result: Mutex<Option<Value>>,
     cancels: Mutex<Vec<String>>,
     hang_session_new: bool,
+    next_conn: AtomicUsize,
     tool_prompt_used: AtomicBool,
     current_model: String,
     available_models: Vec<Value>,
@@ -49,6 +50,7 @@ impl Default for MockState {
             last_mcp_result: Mutex::new(None),
             cancels: Mutex::new(Vec::new()),
             hang_session_new: false,
+            next_conn: AtomicUsize::new(0),
             tool_prompt_used: AtomicBool::new(false),
             current_model: "hy4.1-flash".to_string(),
             available_models: vec![
@@ -72,7 +74,10 @@ async fn spawn_mock_with(state: MockState) -> (Arc<MockState>, String) {
         )
         .route(
             "/api/v1/acp/connect",
-            post(|| async { Json(json!({ "connectionId": "conn-test" })) }),
+            post(|State(state): State<Arc<MockState>>| async move {
+                let n = state.next_conn.fetch_add(1, Ordering::SeqCst) + 1;
+                Json(json!({ "connectionId": format!("conn-{n}") }))
+            }),
         )
         .route("/api/v1/acp", post(mock_acp))
         .with_state(state.clone());
@@ -95,11 +100,11 @@ async fn mock_acp(
             .and_then(|v| v.to_str().ok()),
         Some("1")
     );
-    assert_eq!(
+    assert!(
         headers
             .get("acp-connection-id")
-            .and_then(|v| v.to_str().ok()),
-        Some("conn-test")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("conn-"))
     );
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     match req
@@ -116,7 +121,10 @@ async fn mock_acp(
             if state.hang_session_new {
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
-            state.session_news.fetch_add(1, Ordering::SeqCst);
+            let sid = format!(
+                "sess-{}",
+                state.session_news.fetch_add(1, Ordering::SeqCst) + 1
+            );
             if let Some(url) = req
                 .pointer("/params/mcpServers/0/url")
                 .and_then(Value::as_str)
@@ -129,7 +137,7 @@ async fn mock_acp(
                     "jsonrpc": "2.0",
                     "method": "session/update",
                     "params": {
-                        "sessionId": "sess-1",
+                        "sessionId": sid.clone(),
                         "update": { "sessionUpdate": "config_option_update", "configOptions": [] }
                     }
                 }),
@@ -137,7 +145,7 @@ async fn mock_acp(
                     "jsonrpc": "2.0",
                     "id": id,
                     "result": {
-                        "sessionId": "sess-1",
+                        "sessionId": sid.clone(),
                         "models": {
                             "currentModelId": state.current_model,
                             "availableModels": state.available_models
@@ -155,6 +163,11 @@ async fn mock_acp(
         })]),
         "session/prompt" => {
             state.prompts.fetch_add(1, Ordering::SeqCst);
+            let sid = req
+                .pointer("/params/sessionId")
+                .and_then(Value::as_str)
+                .unwrap_or("sess-1")
+                .to_string();
             let text = req
                 .pointer("/params/prompt/0/text")
                 .and_then(Value::as_str)
@@ -228,7 +241,7 @@ async fn mock_acp(
                                 "jsonrpc": "2.0",
                                 "method": "session/update",
                                 "params": {
-                                    "sessionId": "sess-1",
+                                    "sessionId": sid.clone(),
                                     "update": {
                                         "sessionUpdate": "agent_message_chunk",
                                         "content": {
@@ -262,7 +275,7 @@ async fn mock_acp(
                     "jsonrpc": "2.0",
                     "method": "session/update",
                     "params": {
-                        "sessionId": "sess-1",
+                        "sessionId": sid.clone(),
                         "update": { "sessionUpdate": "usage_update", "used": 10, "size": 100 }
                     }
                 }),
@@ -270,7 +283,7 @@ async fn mock_acp(
                     "jsonrpc": "2.0",
                     "method": "session/update",
                     "params": {
-                        "sessionId": "sess-1",
+                        "sessionId": sid.clone(),
                         "update": {
                             "sessionUpdate": "agent_thought_chunk",
                             "content": { "type": "text", "text": "think" }
@@ -281,7 +294,7 @@ async fn mock_acp(
                     "jsonrpc": "2.0",
                     "method": "session/update",
                     "params": {
-                        "sessionId": "sess-1",
+                        "sessionId": sid.clone(),
                         "update": {
                             "sessionUpdate": "agent_message_chunk",
                             "content": { "type": "text", "text": "你" }
@@ -292,7 +305,7 @@ async fn mock_acp(
                     "jsonrpc": "2.0",
                     "method": "session/update",
                     "params": {
-                        "sessionId": "sess-1",
+                        "sessionId": sid.clone(),
                         "update": {
                             "sessionUpdate": "agent_message_chunk",
                             "content": { "type": "text", "text": "好" }
@@ -303,7 +316,7 @@ async fn mock_acp(
                     "jsonrpc": "2.0",
                     "method": "session/update",
                     "params": {
-                        "sessionId": "sess-1",
+                        "sessionId": sid.clone(),
                         "update": {
                             "sessionUpdate": "usage_update",
                             "used": 30,

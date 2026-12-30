@@ -68,7 +68,8 @@ pub struct CodeBuddyConfig {
     /// Route each distinct caller system prompt to its own managed serve
     /// process via `--system-prompt-file` (managed mode only).
     pub use_harness_system_prompt: bool,
-    /// Maximum number of concurrent per-prompt upstream serve processes.
+    /// Soft cap on retained idle warm serve lanes. Active and tool-suspended
+    /// sessions always get exclusive lanes and are never evicted to meet it.
     pub max_upstreams: usize,
     /// Skip the built-in plugin marketplace.
     pub skip_builtin_marketplace: bool,

@@ -31,7 +31,7 @@ strip_builtin_prompt = true
 system_prompt = ""
 # 把请求里的 system 消息作为真正的系统提示词：每个不同的 system 内容懒启动一个独立 serve（仅 managed 模式）
 use_harness_system_prompt = true
-# 同时保留的按 system prompt 区分的 serve 实例上限
+# 最多保留的空闲热备 serve lane 数（软上限）；运行中或挂起等待工具结果的会话各自独占 serve lane，不受此上限挤占
 max_upstreams = 4
 # 跳过内置插件市场（CODEBUDDY_SKIP_BUILTIN_MARKETPLACE=1）
 skip_builtin_marketplace = true

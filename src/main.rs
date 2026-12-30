@@ -14,7 +14,6 @@ use codebuddy_bridge::server::{AppState, HealthTarget, build_router};
 use codebuddy_bridge::tools::ToolBridge;
 use codebuddy_bridge::unix_now;
 use codebuddy_bridge::upstream::acp::AcpClient;
-use codebuddy_bridge::upstream::process::spawn_serve;
 use tokio::net::TcpListener;
 
 #[derive(Debug, Parser)]
@@ -81,12 +80,11 @@ async fn run() -> anyhow::Result<()> {
         "starting codebuddy-bridge"
     );
 
-    let mut single_serve = None;
     let mut single_client: Option<Arc<AcpClient>> = None;
     let mut router: Option<Arc<CodeBuddyRouter>> = None;
 
     let (backend, health, model_catalog): (Arc<dyn AgentBackend>, HealthTarget, ModelCatalog) =
-        if routed {
+        if cfg.codebuddy.managed {
             let instance = Arc::new(CodeBuddyRouter::new(
                 cfg.codebuddy.clone(),
                 tool_bridge.clone(),
@@ -100,11 +98,8 @@ async fn run() -> anyhow::Result<()> {
                 catalog,
             )
         } else {
-            single_serve = if cfg.codebuddy.managed {
-                Some(spawn_serve(&cfg.codebuddy).await?)
-            } else {
-                None
-            };
+            // External unmanaged serve: a single serial lane owns turns on it so
+            // its process-global MCP configuration is never multiplexed.
             let client = Arc::new(AcpClient::new(
                 upstream_base.clone(),
                 if cfg.codebuddy.password.is_empty() {
@@ -117,7 +112,7 @@ async fn run() -> anyhow::Result<()> {
             single_client = Some(client.clone());
 
             let cwd = cfg.codebuddy.resolved_cwd().to_string_lossy().into_owned();
-            let catalog = ModelCatalog::live_single(client.clone(), cwd.clone());
+            let catalog = ModelCatalog::live_single(client.fork().into(), cwd.clone());
             let backend = Arc::new(CodeBuddyBackend::new(
                 client.clone(),
                 tool_bridge.clone(),
@@ -154,9 +149,9 @@ async fn run() -> anyhow::Result<()> {
 
     println!("codebuddy-bridge v{}", env!("CARGO_PKG_VERSION"));
     println!("  OpenAI base URL : http://{addr}/v1");
-    if routed {
+    if cfg.codebuddy.managed {
         println!(
-            "  Upstream        : on-demand codebuddy --serve from port {}",
+            "  Upstream        : isolated codebuddy --serve lanes from port {}",
             cfg.codebuddy.port
         );
     } else {
@@ -187,7 +182,6 @@ async fn run() -> anyhow::Result<()> {
     if let Some(client) = &single_client {
         client.close().await;
     }
-    drop(single_serve);
     tracing::info!("shutdown complete");
     Ok(())
 }

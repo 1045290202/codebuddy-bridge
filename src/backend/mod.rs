@@ -35,5 +35,5 @@ pub trait AgentBackend: Send + Sync + 'static {
 pub mod catalog;
 /// CodeBuddy CLI backend.
 pub mod codebuddy;
-/// Per-system-prompt managed serve router.
+/// Isolated serve-lane pool router.
 pub mod router;

@@ -17,7 +17,7 @@ axum HTTP 层 (src/server.rs)
    │  ChatRequest
    ▼
 CodeBuddyBackend (src/backend/codebuddy.rs)
-   │  会话池、prompt 组装、事件翻译
+   │  单 lane 会话驱动、prompt 组装、事件翻译
    ▼
 AcpClient (src/upstream/acp.rs)
    │  HTTP + SSE: /api/v1/acp/connect、/api/v1/acp
@@ -34,7 +34,9 @@ CodeBuddy 模型服务
 
 CodeBuddy 2.186.0 的 `codebuddy --serve` 里，系统提示只能在进程级用 `--system-prompt` / `--system-prompt-file` 设置：ACP `session/new` 的 schema 虽然带 `systemPrompt` 字段，但 `AcpAgent.newSession()` 并不读取它，实测传 `{mode:"override", content:[...]}` 无效果；把 harness 的 system 文本塞进用户消息也会被模型当作普通用户文本（实测模型可能明确拒绝把它当系统提示）。
 
-因此默认开启 `use_harness_system_prompt`：`CodeBuddyRouter` 按请求的完整 `system_text` 做键，首次出现时懒启动一个独立的 `codebuddy --serve` 实例（端口从 `codebuddy.port` 起找空闲端口），把 system 文本写入 `<profile>/system-prompts/system-<port>.txt` 并传 `--system-prompt-file`；空 system 使用 `--system-prompt " "`。实例缓存复用，超出 `max_upstreams` 按最近使用淘汰；每个实例内部仍使用原有的 ACP client / session 池 / 事件翻译。
+因此默认开启 `use_harness_system_prompt`：`CodeBuddyRouter` 按请求的完整 `system_text` 做 lane 键，首次需要时为该键懒启动隔离的 `codebuddy --serve` lane（端口从 `codebuddy.port` 起探测空闲端口并在进程内预留），把 system 文本写入 `<profile>/system-prompts/system-<port>.txt` 并传 `--system-prompt-file`；空 system 使用 `--system-prompt " "`。
+
+所有托管模式（包括关闭 `use_harness_system_prompt` 的托管模式，此时 system 文本嵌入首轮 user prompt）都统一走 lane 池调度，不再把并发会话塞进同一个 `codebuddy --serve` 进程。
 
 同一客户端多次请求的 system 内容通常保持一致（可能拆成多个 text part，实测约 1.3 万字符），因此一般一个实例即可服务该客户端的全部会话；请求里的 `tools` 数组在此模式下被忽略。非 managed 模式（外部 serve）或关闭该开关时退回单 serve，并把 system 文本以 `[System Instructions]` 块嵌入首轮 user prompt。
 
@@ -83,15 +85,26 @@ CodeBuddy 2.186.0 的 `codebuddy --serve` 里，系统提示只能在进程级�
   - 回退模式（`embed_system_prompt = true`）：无历史且 `system_text` 非空时发 `[System Instructions] ... [User Message] ...`；有历史时把 system 块放在历史前
 - 复用会话的 prompt：只发最后一条 user 的文本与图片，CodeBuddy 原生历史续接
 
-## 会话池
+## 会话与 lane 隔离（独占 lane）
 
-- 键：`model` + `system_text` + 客户端 `user` 字段 + `tools_fingerprint`（工具定义按函数名排序后计算，与下发顺序无关）+ `messages_before`
-- 匹配成功：跳过正在挂起工具回合的 session（`suspended` 标记），拿该 session 的 turn 锁后二次校验历史；精确相等优先，否则走兼容匹配：回合数、角色序列、`tool_calls`/`tool_call_id` 与 assistant/tool 回合文本必须相等，user 回合允许因客户端每轮重渲染附件或 `<system-reminder>` 上下文块造成的差异（一方是另一方后缀，或剥离 `system-reminder` 块后相等）
-- 匹配失败：先取消本后端所有已放弃的挂起工具回合（释放 serve 的 prompt 槽位并发送 `session/cancel`），再 `session/new`（并按需 `session/set_model`）后新建，把请求历史记为初始 `history`
-- 成功结束后 `history = 本次 all_turns + assistant 文本`
-- 出错、refusal 或客户端断开：移除该 session，并异步发送 `session/cancel` 通知
-- TTL（默认 1800s）与数量上限（默认 64）按最近使用时间淘汰
-- 准备会话（池匹配、`session/new`、`session/set_model`）和等待 serve 接受 `session/prompt` 都受 `stream_idle_timeout_secs` 限制，超时返回 504 `timeout_error`
+CodeBuddy 2.192.0 源码实证：ACP `AcpAgent` 与 render loop 按 `acp-connection-id` 创建（`agentManager.get(connectionId)`），`createPromptIterator` 绑定连接初始会话；同一 ACP 连接再开新会话时，后续 `session/prompt` 会被投进旧会话的队列（`route=parkInQueue runState=idle`）只进不出。同时 ACP `session/new` 的 `mcpServers` 写入进程级 DYNAMIC 配置，同一 serve 并发会话的工具回调无法靠 URL 区分。因此 bridge 采用 **lane 独占模型**：一个托管 `codebuddy --serve` 进程就是一个 lane，同一时刻至多承载一个运行中或工具挂起中的回合；每个新 CodeBuddy 会话都在该 lane 上新建独立的 ACP 连接（`AcpClient::fork()`，共享 HTTP 连接池但独立 `acp-connection-id`）。
+
+请求在 lane 池中的分配顺序（认领全程同步、非阻塞 `turn_lock.try_lock()`，绝不无限等待别的回合）：
+
+1. **工具结果续接**：查找持有匹配挂起回合的 lane（`tool_call_id` 集合、数量、`model`/`system_text`/`tools_fingerprint`/`client_key` 与 `history_matches` 全部匹配才原子取出），在原 ACP 连接与**同一条 `session/prompt` SSE 流**上继续读。续接后 `turn_lock` 始终连续持有，不经过池选择。
+2. **复用会话续接**：找同 lane 键、非毒化、当前 `turn_lock` 空闲且无挂起回合，且 `model` + `system_text` + 客户端 `user` 字段 + `tools_fingerprint`（工具定义按函数名排序后计算，与下发顺序无关）一致、`history_matches`（回合数、角色序列、`tool_calls`/`tool_call_id` 与 assistant/tool 回合文本必须相等，user 回合允许附件或 `<system-reminder>` 渲染差异，一方是另一方后缀或剥离 `system-reminder` 块后相等）匹配的空闲 lane，直接发最后一条 user 的 continuation prompt。
+3. **重绑空闲 lane**：同 lane 键、完全空闲的 lane 可换绑新会话：先清旧会话绑定，用 `client.fork()` 新建 ACP 连接 `session/new`（并按需 `session/set_model`），成功后关闭旧 ACP 连接（`DELETE /api/v1/acp` 触发 CodeBuddy 释放 AcpAgent 并退出旧 render loop）。lane 的 `mcp_token`（URL）保持不变，DYNAMIC MCP 槽位不重配连接。
+4. **新建 lane**：以上都不可用时异步拉起新 `codebuddy --serve` lane（不持锁等待，多个并发子代理可并行冷启动）。并发超过 `max_upstreams` 也允许临时超出，绝不让活跃会话互相等待或串线。
+
+容量与生命周期：
+
+- `max_upstreams`（默认 4）是**空闲热备 lane 的软上限**，不再强杀活跃或工具挂起的 lane；超出时在认领后、回合结束后和 30s 周期 reaper 中淘汰最久未用的空闲 lane。淘汰时持有 `turn_lock` 守卫再移出池，杜绝与并发认领的竞争。
+- 空闲 lane 超过 `session_ttl_secs`（默认 1800s）由 reaper 淘汰释放进程内存。
+- 挂起回合只归所属 lane 所有。托管模式下**绝不因为别的会话新建而取消挂起回合**（不同会话走不同 lane）；挂起回合超过 `session_ttl_secs` 未收到客户端工具结果才过期清理（取消 MCP 等待并发送 `session/cancel`）。
+- 回合出错、超时、上游流提前结束或客户端断开：`TurnGuard`（持有 `Weak<Inner>` 避免 `SuspendedTurn` 引用环）清除会话绑定并把 lane 标记为 `poisoned`；路由层立即或经 reaper 将毒化 lane 移出池并销毁其 serve 进程，下次请求自动拉起干净 lane，不会复用已坏队列。
+- `drive_turn` 只处理 `params.sessionId` 等于当前会话的 `session/update`（忽略其他会话通知），并以 `rpc_id` 匹配最终响应。
+- 准备会话（`session/new`、`session/set_model`）和等待 serve 接受 `session/prompt` 都受 `stream_idle_timeout_secs` 限制，超时返回 504 `timeout_error`。
+- 非托管外部 serve（`managed = false`）无法由 bridge 拉起新进程，退回单 lane 模式：串行有界等待 `turn_lock`（超时返回 504 而非永久挂起），换绑新会话时同样使用 fork 的新 ACP 连接，并只回收该唯一 lane 上已放弃的挂起回合。
 
 ## 模型列表与默认模型（实时目录）
 
@@ -100,7 +113,7 @@ CodeBuddy 2.186.0 的 `codebuddy --serve` 里，系统提示只能在进程级�
 - 首次查询经 ACP `session/new` 读取 `result.models.availableModels`（每项含 `modelId`、`name`）与 `currentModelId`；`/v1/models` 映射成 OpenAI `model` 对象（`id`/`object`/`created`/`owned_by`，有名称时附带 `name`）
 - 默认模型取 `currentModelId`（未上报时取 `availableModels` 第一项）；HTTP 层在 `normalize_request` 前把它解析成具体模型 ID，请求显式指定 `model` 时不查询目录
 - 成功结果缓存 600 秒；查询失败或返回空目录时沿用最近一次成功快照并改为 30 秒后重试；从未成功过则返回 502 `upstream_error`
-- 路由模式优先复用已有 serve 实例（不额外拉起进程），没有实例时才通过空 system prompt 键启动一个；单 serve 模式直接复用现有 ACP 连接
+- 托管模式使用独立的 catalog-only serve 查询模型目录，绝不在聊天 lane 上执行查询用的 `session/new`（避免触发 DYNAMIC MCP 重配影响挂起工具回合）；外部非托管模式使用独立 fork 的 ACP 客户端查询
 - `session/new` 查询会在 serve 内留下一个未使用会话（`session/delete` 未在此 ACP 端点实现），仅存在于内存且受上述缓存限制
 
 ## 工具调用（OpenAI tools → MCP）
@@ -108,11 +121,11 @@ CodeBuddy 2.186.0 的 `codebuddy --serve` 里，系统提示只能在进程级�
 请求里的 OpenAI `tools` 不直接传给 CodeBuddy 模型接口，而是由 bridge 转成一个按会话隔离的本地 MCP 服务：
 
 1. `normalize_request` 解析 `tools`（仅 `type = "function"`）并计算 `tools_fingerprint`；会话池键加入该指纹，工具集变化时新建 CodeBuddy session。
-2. 每个 `CodeBuddyBackend`（即每个 serve 实例）创建时生成一个稳定的 MCP token（`serve-<uuid>`），同一 serve 上所有 session 的 `session/new` 都挂载同一个 `{ "type": "http", "name": "bridge", "url": "http://<bridge>/mcp/<token>", "headers": [] }`，并在建 session 前把 `req.tools` 写入该 token 的工具目录。CodeBuddy CLI 的 dynamic MCP 配置是进程级单槽，URL 变化会替换并关闭旧 MCP 连接，所以不能按 session 换 URL；相同 URL 下 reconcile 会保留运行中的 MCP 连接。serve 以 `--tools ""` 保持内置工具禁用，`CODEBUDDY_DEFER_TOOL_LOADING=0` 让 MCP 工具直接进入模型工具列表；`--permission-mode dontAsk` 下 MCP 工具可直接调用（实测）。
+2. 每个 lane（`CodeBuddyBackend`）创建时生成一个稳定的 MCP token（`serve-<uuid>`），lane 上每次 `session/new` 都挂载同一个 `{ "type": "http", "name": "bridge", "url": "http://<bridge>/mcp/<token>", "headers": [] }`，并在建 session 前把 `req.tools` 写入该 token 的工具目录。由于同一 lane 同一时刻至多只有一个运行中或挂起中的会话，该 token 对应的工具目录、活跃回合注册与待处理工具调用天然独占，不存在跨会话 focus 竞争；lane 内切换新会话时也沿用同一 URL，且只在没有挂起工具调用时才允许换绑。CodeBuddy CLI 的 dynamic MCP 配置是进程级单槽，URL 变化会替换并关闭旧 MCP 连接，所以不能按 session 换 URL；相同 URL 下 reconcile 会保留运行中的 MCP 连接。serve 以 `--tools ""` 保持内置工具禁用，`CODEBUDDY_DEFER_TOOL_LOADING=0` 让 MCP 工具直接进入模型工具列表；`--permission-mode dontAsk` 下 MCP 工具可直接调用（实测）。
 3. bridge 的 `/mcp/{token}` 端点实现 MCP JSON-RPC 子集：`initialize`、`notifications/initialized`（202）、`ping`、`tools/list`、`tools/call`；GET 返回 405，CodeBuddy 的 MCP 客户端接受。
-4. 模型调用 MCP `tools/call` 时，HTTP handler 生成 `call_<uuid>`、在 `ToolBridge` 登记一个等待结果的 oneshot，并把调用发给当前聚焦的回合 channel（同一 token 可能同时有多个等待中的 `drive_turn`，每个回合收到上游事件时都会重新聚焦自己，serve 一次只执行一个 prompt）。回合循环 `select!` 到该调用后，再等 80ms 收集并行调用，生成 `ToolCall` 列表，然后把 CodeBuddy 的 `RpcStream`、回合锁和清理守卫移入 `SuspendedTurn`（按工具调用 ID 建索引），再向 OpenAI 客户端发出 `ToolCalls`、usage（若有）和 `finish_reason: "tool_calls"`。
-5. 挂起回合在 `SuspendedTurn` 中记录 `expected_before`（挂起时的 `all_turns` 加上本轮工具调用的 assistant 轮次）。下一请求到达时，`find_and_take_suspended` 只做**只读前置校验、全部满足才原子取出**：消息以纯 `tool` 结尾、全部 `tool_call_id` 属于同一未消费挂起回合且数量一致、`model`/`tools_fingerprint`/`client_key` 相同、`history_matches(expected_before, req.messages_before)` 成立。满足时走 `resume_turn`，触发 `ToolBridge` 的 oneshot（`ToolCallOutput { text, images }`）让挂起的 MCP 响应返回 CodeBuddy，并在**同一个** `session/prompt` SSE 流上继续读作为本次响应。任一条件不满足（如请求属于压缩摘要 fork、压缩后保留段重放了旧 `tool_result`、重试或改写了历史）时不消费挂起状态、不报错 400，直接走 `start_turn` 新建会话完整渲染历史（含工具结果），并由 `prepare` 取消遗留挂起回合释放 serve 串行 prompt 槽位。模型继续发起新的工具调用时会再次挂起，直到给出最终文本。
-6. 回合最终完成时历史更新为「本次请求的 `all_turns` + 最终 assistant 文本」，会话继续留在池中供后续普通请求复用。挂起回合超过 `session_ttl_secs` 由后台 reaper（30s 周期）清理并取消 session；新建 session（匹配失败走新回合）前会取消本后端遗留的挂起回合，避免已放弃的回合占住 serve 的 prompt 槽位、让后续 prompt 永久排队；`SuspendedTurn` 被丢弃时清理守卫会发送 `session/cancel` 并让挂起 MCP 调用返回错误。CodeBuddy MCP 工具默认超时为 1 小时（`MCP_TOOL_TIMEOUT` 可调），足以等待客户端执行和授权。
+4. 模型调用 MCP `tools/call` 时，HTTP handler 生成 `call_<uuid>`、在 `ToolBridge` 登记一个等待结果的 oneshot，并把调用发给该 lane token 当前聚焦的回合 channel（一个 lane token 同一时刻至多只有一个 `drive_turn`）。回合循环 `select!` 到该调用后，再等 80ms 收集并行调用，生成 `ToolCall` 列表，然后把 CodeBuddy 的 `RpcStream`、lane 回合锁守卫和清理守卫移入 `SuspendedTurn`（挂起期间持续持有 lane `turn_lock`，使其他请求的非阻塞认领自动跳过该 lane），再向 OpenAI 客户端发出 `ToolCalls`、usage（若有）和 `finish_reason: "tool_calls"`。
+5. 挂起回合在 `SuspendedTurn` 中记录 `expected_before`（挂起时的 `all_turns` 加上本轮工具调用的 assistant 轮次）。路由层遍历各 lane 调用 `find_and_take_suspended`，只做**只读前置校验、全部满足才原子取出**：消息以纯 `tool` 结尾、全部 `tool_call_id` 属于同一未消费挂起回合且数量一致、`model`/`system_text`/`tools_fingerprint`/`client_key` 相同、`history_matches(expected_before, req.messages_before)` 成立。满足时走 `resume_turn`，触发 `ToolBridge` 的 oneshot（`ToolCallOutput { text, images }`）让挂起的 MCP 响应返回 CodeBuddy，并在**同一个** `session/prompt` SSE 流上继续读作为本次响应。任一条件不满足（如请求属于压缩摘要 fork、压缩后保留段重放了旧 `tool_result`、重试或改写了历史）时不消费挂起状态、不报错 400，而是把该请求分配给其他空闲 lane 或新 lane 重放完整历史（含工具结果），原挂起 lane 保持原样等待自己的工具结果。模型继续发起新的工具调用时会再次挂起，直到给出最终文本。
+6. 回合最终完成时历史更新为「本次请求的 `all_turns` + 最终 assistant 文本」，会话留在原 lane 供后续普通请求续接。挂起回合超过 `session_ttl_secs` 由后台 reaper（30s 周期）清理并取消 session；托管模式下其他会话的新建**不会**取消本 lane 的挂起回合（仅外部非托管单 lane 为回收唯一槽位时取消本 lane 遗留挂起回合，或挂起回合 TTL 过期时清理）；lane 被整体淘汰/关闭时 `Inner::drop` 调用 `unregister_catalog` 注销 token 目录并断开所有待处理 MCP 结果，使挂起的 MCP handler 立即返回错误。CodeBuddy MCP 工具默认超时为 1 小时（`MCP_TOOL_TIMEOUT` 可调），足以等待客户端执行和授权。
 
 ## 事件映射
 

@@ -328,15 +328,16 @@ pub async fn spawn_serve(cfg: &CodeBuddyConfig) -> Result<ManagedServe, BridgeEr
     spawn_serve_inner(cfg, None).await
 }
 
-/// Spawn a per-prompt `codebuddy --serve` instance on a specific port.
+/// Spawn a `codebuddy --serve` instance on a specific port with an optional
+/// per-instance system prompt override.
 pub async fn spawn_serve_on(
     cfg: &CodeBuddyConfig,
     port: u16,
-    prompt: SystemPromptArg,
+    prompt: Option<SystemPromptArg>,
 ) -> Result<ManagedServe, BridgeError> {
     let mut per_instance = cfg.clone();
     per_instance.port = port;
-    spawn_serve_inner(&per_instance, Some(prompt)).await
+    spawn_serve_inner(&per_instance, prompt).await
 }
 
 async fn spawn_serve_inner(
