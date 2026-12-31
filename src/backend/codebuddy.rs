@@ -291,15 +291,24 @@ impl CodeBuddyBackend {
             .pointer("/models/currentModelId")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        let mut config_options = result.get("configOptions").cloned();
         if !req.model.is_empty() && current_model != req.model {
             match client
                 .rpc_unary(
-                    "session/set_model",
-                    json!({ "sessionId": session_id, "modelId": req.model }),
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": session_id,
+                        "configId": "model",
+                        "value": req.model,
+                    }),
                 )
                 .await
             {
-                Ok(_) => {}
+                Ok(resp) => {
+                    if let Some(opts) = resp.get("configOptions") {
+                        config_options = Some(opts.clone());
+                    }
+                }
                 Err(BridgeError::Acp {
                     code: -32602,
                     message,
@@ -310,6 +319,28 @@ impl CodeBuddyBackend {
                     )));
                 }
                 Err(err) => return Err(err),
+            }
+        }
+        if let Some(max_window) = config_options.as_ref().and_then(max_context_window_option) {
+            // ACP sessions default to supportedLengths[0] (e.g. 300K even on a
+            // 960K model); pin the budget to the model's largest supported tier.
+            if let Err(err) = client
+                .rpc_unary(
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": session_id,
+                        "configId": "context_window",
+                        "value": max_window,
+                    }),
+                )
+                .await
+            {
+                tracing::warn!(
+                    session_id = %session_id,
+                    context_window = %max_window,
+                    error = %err,
+                    "failed to set max context_window budget"
+                );
             }
         }
         tracing::debug!(
@@ -971,6 +1002,9 @@ impl CodeBuddyBackend {
                                 continue 'turn;
                             }
                             if let Some(update) = msg.pointer("/params/update") {
+                                if is_compact_internal_update(update) {
+                                    continue 'turn;
+                                }
                                 let kind = update
                                     .get("sessionUpdate")
                                     .and_then(Value::as_str)
@@ -1343,6 +1377,36 @@ fn bridge_tool_short_name(raw_name: &str, tools: &[ToolDefinition]) -> Option<St
         return Some(raw_name.to_string());
     }
     None
+}
+
+fn max_context_window_option(config_options: &Value) -> Option<String> {
+    config_options
+        .as_array()?
+        .iter()
+        .filter(|opt| opt.get("id").and_then(Value::as_str) == Some("context_window"))
+        .flat_map(|opt| opt.get("options").and_then(Value::as_array))
+        .flatten()
+        .filter_map(|item| {
+            let raw = item.get("value").and_then(Value::as_str)?;
+            let value = raw.parse::<u64>().ok()?;
+            (value > 0).then(|| (value, raw.to_string()))
+        })
+        .max_by_key(|(value, _)| *value)
+        .map(|(_, raw)| raw)
+}
+
+fn is_compact_internal_update(update: &Value) -> bool {
+    if update
+        .pointer("/_meta/codebuddy.ai~1isCompactInternal")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    update
+        .get("messageId")
+        .and_then(Value::as_str)
+        .is_some_and(|id| id.starts_with("compact-maxtoken-"))
 }
 
 /// Extract `(upstream toolCallId, short bridge tool name)` from an ACP
@@ -1732,6 +1796,52 @@ fn strip_system_reminders(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn max_context_window_option_picks_largest_supported_tier() {
+        let opts = json!([
+            { "type": "select", "id": "model", "options": [{ "value": "hy4.1-flash" }] },
+            {
+                "type": "select",
+                "id": "context_window",
+                "currentValue": "300000",
+                "options": [
+                    { "value": "300000", "name": "300K" },
+                    { "value": "960000", "name": "960K" },
+                    { "value": "600000", "name": "600K" }
+                ]
+            }
+        ]);
+        assert_eq!(max_context_window_option(&opts).as_deref(), Some("960000"));
+        assert_eq!(max_context_window_option(&json!([])), None);
+        assert_eq!(max_context_window_option(&Value::Null), None);
+        assert_eq!(
+            max_context_window_option(&json!([
+                { "id": "context_window", "options": [{ "value": "abc" }, { "value": "0" }] }
+            ])),
+            None
+        );
+    }
+
+    #[test]
+    fn compact_internal_update_detection() {
+        assert!(is_compact_internal_update(&json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "<conversation_history_summary><summary>" },
+            "_meta": { "codebuddy.ai/isCompactInternal": true }
+        })));
+        assert!(is_compact_internal_update(&json!({
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": "compact-maxtoken-abc-123",
+            "content": { "type": "text", "text": "chunk" }
+        })));
+        assert!(!is_compact_internal_update(&json!({
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": "msg-1",
+            "content": { "type": "text", "text": "hello" },
+            "_meta": { "codebuddy.ai/isCompactInternal": false }
+        })));
+    }
 
     fn turn(role: &str, text: &str) -> ChatTurn {
         ChatTurn {

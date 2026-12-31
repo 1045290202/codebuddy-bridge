@@ -37,6 +37,9 @@ struct MockState {
     tool_prompt_used: AtomicBool,
     current_model: String,
     available_models: Vec<Value>,
+    config_calls: Mutex<Vec<(String, String)>>,
+    default_config_options: Value,
+    model_config_options: Option<Value>,
 }
 
 impl Default for MockState {
@@ -59,6 +62,19 @@ impl Default for MockState {
                 json!({ "modelId": "hy4.1-flash", "name": "Hy4.1 flash" }),
                 json!({ "modelId": "glm-5.4", "name": "GLM-5.4" }),
             ],
+            config_calls: Mutex::new(Vec::new()),
+            default_config_options: json!([
+                {
+                    "type": "select",
+                    "id": "context_window",
+                    "currentValue": "300000",
+                    "options": [
+                        { "value": "300000", "name": "300K" },
+                        { "value": "960000", "name": "960K" }
+                    ]
+                }
+            ]),
+            model_config_options: None,
         }
     }
 }
@@ -153,7 +169,7 @@ async fn mock_acp(
                             "availableModels": state.available_models
                         },
                         "modes": {},
-                        "configOptions": []
+                        "configOptions": state.default_config_options
                     }
                 }),
             ])
@@ -163,6 +179,36 @@ async fn mock_acp(
             "id": id,
             "result": { "modelId": req.pointer("/params/modelId").cloned().unwrap_or(Value::Null) }
         })]),
+        "session/set_config_option" => {
+            let config_id = req
+                .pointer("/params/configId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let value = req
+                .pointer("/params/value")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            state
+                .config_calls
+                .lock()
+                .unwrap()
+                .push((config_id.clone(), value));
+            let config_options = if config_id == "model" {
+                state
+                    .model_config_options
+                    .clone()
+                    .unwrap_or_else(|| state.default_config_options.clone())
+            } else {
+                state.default_config_options.clone()
+            };
+            sse_many(vec![json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "configOptions": config_options }
+            })])
+        }
         "session/prompt" => {
             state.prompts.fetch_add(1, Ordering::SeqCst);
             let sid = req
@@ -175,7 +221,7 @@ async fn mock_acp(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
-            *state.last_prompt_text.lock().unwrap() = text;
+            *state.last_prompt_text.lock().unwrap() = text.clone();
             let mcp_url = state.mcp_url.lock().unwrap().clone();
             let use_tools =
                 mcp_url.is_some() && !state.tool_prompt_used.swap(true, Ordering::SeqCst);
@@ -286,6 +332,58 @@ async fn mock_acp(
                     );
                 };
                 return Sse::new(events).into_response();
+            }
+            if text.contains("TRIGGER_COMPACT_STREAM") {
+                let msg_chunk = |text: &str, extra: Value| {
+                    let mut update = json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": text }
+                    });
+                    for (k, v) in extra.as_object().into_iter().flatten() {
+                        update[k] = v.clone();
+                    }
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": { "sessionId": sid.clone(), "update": update }
+                    })
+                };
+                return sse_many(vec![
+                    msg_chunk("前段", json!({})),
+                    msg_chunk(
+                        "<conversation_history_summary><summary>LEAKED_SUMMARY",
+                        json!({ "_meta": { "codebuddy.ai/isCompactInternal": true } }),
+                    ),
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": sid.clone(),
+                            "update": {
+                                "sessionUpdate": "agent_thought_chunk",
+                                "content": { "type": "text", "text": "LEAKED_THOUGHT" },
+                                "_meta": { "codebuddy.ai/isCompactInternal": true }
+                            }
+                        }
+                    }),
+                    msg_chunk(
+                        "<conversation_history_summary><summary>",
+                        json!({ "messageId": "compact-maxtoken-test-123" }),
+                    ),
+                    msg_chunk(
+                        "</summary></conversation_history_summary>",
+                        json!({ "_meta": { "codebuddy.ai/isCompactInternal": true } }),
+                    ),
+                    msg_chunk("后段", json!({})),
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "stopReason": "end_turn",
+                            "_meta": { "codebuddy.ai/finishReason": "stop" }
+                        }
+                    }),
+                ]);
             }
             sse_many(vec![
                 json!({
@@ -600,6 +698,125 @@ async fn omitted_model_uses_upstream_current_model() {
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["model"], "glm-5.4");
     assert_eq!(mock.session_news.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn context_window_budget_pinned_to_max_for_current_model() {
+    let (mock, mock_url) = spawn_mock().await;
+    let bridge = spawn_bridge(&mock_url).await;
+    let http = reqwest::Client::new();
+
+    let resp = http
+        .post(format!("{bridge}/v1/chat/completions"))
+        .json(&json!({
+            "model": "hy4.1-flash",
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        *mock.config_calls.lock().unwrap(),
+        vec![("context_window".to_string(), "960000".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn context_window_budget_reads_post_switch_model_options() {
+    let (mock, mock_url) = spawn_mock_with(MockState {
+        model_config_options: Some(json!([
+            {
+                "type": "select",
+                "id": "context_window",
+                "currentValue": "200000",
+                "options": [
+                    { "value": "200000", "name": "200K" },
+                    { "value": "1000000", "name": "1M" }
+                ]
+            }
+        ])),
+        ..MockState::default()
+    })
+    .await;
+    let bridge = spawn_bridge(&mock_url).await;
+    let http = reqwest::Client::new();
+
+    let resp = http
+        .post(format!("{bridge}/v1/chat/completions"))
+        .json(&json!({
+            "model": "glm-5.4",
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        *mock.config_calls.lock().unwrap(),
+        vec![
+            ("model".to_string(), "glm-5.4".to_string()),
+            ("context_window".to_string(), "1000000".to_string())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn context_window_not_sent_for_single_tier_model() {
+    let (mock, mock_url) = spawn_mock_with(MockState {
+        default_config_options: json!([]),
+        ..MockState::default()
+    })
+    .await;
+    let bridge = spawn_bridge(&mock_url).await;
+    let http = reqwest::Client::new();
+
+    let resp = http
+        .post(format!("{bridge}/v1/chat/completions"))
+        .json(&json!({
+            "model": "hy4.1-flash",
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(mock.config_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn compact_internal_chunks_are_not_forwarded_to_client() {
+    let (_mock, mock_url) = spawn_mock().await;
+    let bridge = spawn_bridge(&mock_url).await;
+    let http = reqwest::Client::new();
+
+    let resp = http
+        .post(format!("{bridge}/v1/chat/completions"))
+        .json(&json!({
+            "model": "hy4.1-flash",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "TRIGGER_COMPACT_STREAM" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("前段"), "missing leading text: {body}");
+    assert!(body.contains("后段"), "missing trailing text: {body}");
+    assert!(
+        !body.contains("conversation_history_summary"),
+        "leaked summary tag: {body}"
+    );
+    assert!(
+        !body.contains("LEAKED_SUMMARY"),
+        "leaked summary body: {body}"
+    );
+    assert!(
+        !body.contains("LEAKED_THOUGHT"),
+        "leaked compact thought: {body}"
+    );
+    assert!(body.contains("\"finish_reason\":\"stop\""));
 }
 
 #[tokio::test]

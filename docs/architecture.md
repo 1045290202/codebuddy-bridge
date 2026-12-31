@@ -57,7 +57,7 @@ CodeBuddy 2.186.0 的 `codebuddy --serve` 里，系统提示只能在进程级�
   - `CODEBUDDY_SKIP_BUILTIN_MARKETPLACE=1`：跳过内置插件市场
   - 默认会话目录为 `<profile_dir>/workdir`，避免读取工作区里的 `CODEBUDDY.md`、规则或项目配置
 - 环境变量：`CODEBUDDY_DISABLE_AUTO_MEMORY=1`、`CODEBUDDY_MEMORY_ENABLED=0`、`CODEBUDDY_MEMORY_EXTRACTION_DISABLED=1`、`CODEBUDDY_MEMORY_RELEVANCE_DISABLED=1`、`CODEBUDDY_CODE_DISABLE_BACKGROUND_TASKS=1`、`CODEBUDDY_DEFER_TOOL_LOADING=0`（关闭延迟工具加载，使会话挂载的 MCP 工具直接可见，不经 ToolSearch/DeferExecuteTool）
-- `--permission-mode <permission_mode>`（不再传 `--model`，初始模型由 CodeBuddy 自己决定；请求指定模型时经 `session/set_model` 切换）
+- `--permission-mode <permission_mode>`（不再传 `--model`，初始模型由 CodeBuddy 自己决定；请求指定模型时经 `session/set_config_option(configId="model")` 切换）
 
 隔离模式下仍保留的 CodeBuddy 影响：云端产品配置（账号登录、可用模型目录、额度）和 HTTP 协议本身，但系统提示、插件、技能、规则、记忆都不再进入请求。启动流程见 `src/upstream/process.rs`。
 
@@ -70,7 +70,8 @@ CodeBuddy 2.186.0 的 `codebuddy --serve` 里，系统提示只能在进程级�
    - `initialize`：`clientCapabilities.fs/terminal` 均为 false，表示不代理文件系统与终端工具
 3. 每个 CodeBuddy 会话：
    - `session/new`，参数 `{ "cwd": ..., "mcpServers": [] }`（注意实际报文用 `cwd`，不是文档写的 `workingDirectory`）
-   - 若请求模型与 `result.models.currentModelId` 不同，调用 `session/set_model`
+   - 若请求模型与 `result.models.currentModelId` 不同，调用 `session/set_config_option`（`configId="model"`），从响应的 `configOptions` 读取切换后模型的档位；比 `session/set_model` 多带回最新 `configOptions`
+   - 若 `configOptions` 含 `id="context_window"` 的多档选项，调用 `session/set_config_option`（`configId="context_window"`）设为数值最大档：ACP 会话默认取 `supportedLengths[0]`（如 960K 模型默认预算只有 300K，触发 `input + maxOutput >= budget` 阻断压缩），必须显式抬到最大档
    - `session/prompt`，参数 `{ "sessionId": ..., "prompt": [{ "type": "text", ... }, { "type": "image", "data": ..., "mimeType": ... }] }`
 4. HTTP 响应本身是 SSE：`event: message` + `data: <JSON-RPC 消息>`，包含 `session/update` 通知和最后一个与请求 `id` 对应的响应
 
@@ -93,7 +94,7 @@ CodeBuddy 2.192.0 源码实证：ACP `AcpAgent` 与 render loop 按 `acp-connect
 
 1. **工具结果续接**：查找持有匹配挂起回合的 lane（`tool_call_id` 集合、数量、`model`/`system_text`/`tools_fingerprint`/`client_key` 与 `history_matches` 全部匹配才原子取出），在原 ACP 连接与**同一条 `session/prompt` SSE 流**上继续读。续接后 `turn_lock` 始终连续持有，不经过池选择。
 2. **复用会话续接**：找同 lane 键、非毒化、当前 `turn_lock` 空闲且无挂起回合，且 `model` + `system_text` + 客户端 `user` 字段 + `tools_fingerprint`（工具定义按函数名排序后计算，与下发顺序无关）一致、`history_matches`（回合数、角色序列、`tool_calls`/`tool_call_id` 与 assistant/tool 回合文本必须相等，user 回合允许附件或 `<system-reminder>` 渲染差异，一方是另一方后缀或剥离 `system-reminder` 块后相等）匹配的空闲 lane，直接发最后一条 user 的 continuation prompt。
-3. **重绑空闲 lane**：同 lane 键、完全空闲的 lane 可换绑新会话：先清旧会话绑定，用 `client.fork()` 新建 ACP 连接 `session/new`（并按需 `session/set_model`），成功后关闭旧 ACP 连接（`DELETE /api/v1/acp` 触发 CodeBuddy 释放 AcpAgent 并退出旧 render loop）。lane 的 `mcp_token`（URL）保持不变，DYNAMIC MCP 槽位不重配连接。
+3. **重绑空闲 lane**：同 lane 键、完全空闲的 lane 可换绑新会话：先清旧会话绑定，用 `client.fork()` 新建 ACP 连接 `session/new`（并按需 `session/set_config_option` 切模型），成功后关闭旧 ACP 连接（`DELETE /api/v1/acp` 触发 CodeBuddy 释放 AcpAgent 并退出旧 render loop）。lane 的 `mcp_token`（URL）保持不变，DYNAMIC MCP 槽位不重配连接。
 4. **新建 lane**：以上都不可用时异步拉起新 `codebuddy --serve` lane（不持锁等待，多个并发子代理可并行冷启动）。并发超过 `max_upstreams` 也允许临时超出，绝不让活跃会话互相等待或串线。
 
 容量与生命周期：
@@ -102,8 +103,8 @@ CodeBuddy 2.192.0 源码实证：ACP `AcpAgent` 与 render loop 按 `acp-connect
 - 空闲 lane 超过 `session_ttl_secs`（默认 1800s）由 reaper 淘汰释放进程内存。
 - 挂起回合只归所属 lane 所有。托管模式下**绝不因为别的会话新建而取消挂起回合**（不同会话走不同 lane）；挂起回合超过 `session_ttl_secs` 未收到客户端工具结果才过期清理（取消 MCP 等待并发送 `session/cancel`）。
 - 回合出错、超时、上游流提前结束或客户端断开：`TurnGuard`（持有 `Weak<Inner>` 避免 `SuspendedTurn` 引用环）清除会话绑定并把 lane 标记为 `poisoned`；路由层立即或经 reaper 将毒化 lane 移出池并销毁其 serve 进程，下次请求自动拉起干净 lane，不会复用已坏队列。
-- `drive_turn` 只处理 `params.sessionId` 等于当前会话的 `session/update`（忽略其他会话通知），并以 `rpc_id` 匹配最终响应。
-- 准备会话（`session/new`、`session/set_model`）和等待 serve 接受 `session/prompt` 都受 `stream_idle_timeout_secs` 限制，超时返回 504 `timeout_error`。
+- `drive_turn` 只处理 `params.sessionId` 等于当前会话的 `session/update`（忽略其他会话通知），并丢弃压缩内部事件（`_meta["codebuddy.ai/isCompactInternal"] == true` 或 `messageId` 以 `compact-maxtoken-` 开头，CodeBuddy 自动压缩时会把 `<conversation_history_summary>` 标签与摘要正文经 `agent_message_chunk` 广播出来），绝不把它们作为正文/思考转发给客户端；最终以 `rpc_id` 匹配最终响应。
+- 准备会话（`session/new`、`session/set_config_option`）和等待 serve 接受 `session/prompt` 都受 `stream_idle_timeout_secs` 限制，超时返回 504 `timeout_error`。
 - 非托管外部 serve（`managed = false`）无法由 bridge 拉起新进程，退回单 lane 模式：串行有界等待 `turn_lock`（超时返回 504 而非永久挂起），换绑新会话时同样使用 fork 的新 ACP 连接，并只回收该唯一 lane 上已放弃的挂起回合。
 
 ## 模型列表与默认模型（实时目录）
