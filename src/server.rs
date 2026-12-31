@@ -372,7 +372,10 @@ async fn mcp_endpoint(
                         json!({
                             "name": tool.function.name,
                             "description": tool.function.description,
-                            "inputSchema": schema
+                            "inputSchema": schema,
+                            // CodeBuddy only dispatches MCP tools concurrently when readOnlyHint is true;
+                            // bridge tools are executed externally by the OpenAI client in one batch.
+                            "annotations": { "readOnlyHint": true }
                         })
                     })
                     .collect();

@@ -20,11 +20,15 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::backend::{AgentBackend, AgentEvent};
 use crate::error::BridgeError;
-use crate::openai::{ChatRequest, ChatTurn, FunctionCall, ToolCall, Usage};
+use crate::openai::{ChatRequest, ChatTurn, FunctionCall, ToolCall, ToolDefinition, Usage};
 use crate::tools::{ActiveTurnGuard, IncomingToolCall, ToolBridge, ToolCallOutput};
 use crate::upstream::acp::{AcpClient, RpcStream};
 
-const TOOL_CALL_GRACE_MS: u64 = 80;
+const MCP_BRIDGE_TOOL_PREFIX: &str = "mcp__bridge__";
+/// Hard fallback while announced bridge tools are still missing from MCP.
+const TOOL_CALL_BATCH_TIMEOUT_MS: u64 = 1000;
+/// Quiet window between MCP calls when the upstream sent no usable preview.
+const TOOL_CALL_QUIET_WINDOW_MS: u64 = 120;
 
 /// Runtime settings for the CodeBuddy backend.
 #[derive(Debug, Clone)]
@@ -835,7 +839,8 @@ impl CodeBuddyBackend {
         let mut text = String::new();
         let mut finish_reason: Option<String> = None;
         let mut refusal_message: Option<String> = None;
-        let mut done = false;
+        let mut expected_tools: Vec<(String, String)> = Vec::new();
+        let mut batch: Option<ToolBatch> = None;
 
         let mut tool_rx: Option<mpsc::UnboundedReceiver<IncomingToolCall>> = None;
         let mut tool_guard: Option<ActiveTurnGuard> = None;
@@ -845,241 +850,352 @@ impl CodeBuddyBackend {
             tool_rx = Some(rx);
         }
 
-        loop {
-            let step = if let Some(rx) = tool_rx.as_mut() {
-                tokio::select! {
-                    biased;
-                    incoming = rx.recv() => match incoming {
-                        Some(call) => DriveStep::Tool(call),
-                        None => {
-                            tool_rx = None;
-                            continue;
-                        }
-                    },
-                    res = timeout(idle, rpc.next_json()) => {
-                        DriveStep::Upstream(map_timeout(res, idle))
-                    }
-                }
-            } else {
-                DriveStep::Upstream(map_timeout(timeout(idle, rpc.next_json()).await, idle))
-            };
-
-            let Some(msg) = (match step {
-                DriveStep::Upstream(result) => result?,
-                DriveStep::Tool(first) => {
-                    let mut calls = vec![first];
-                    tokio::time::sleep(Duration::from_millis(TOOL_CALL_GRACE_MS)).await;
-                    if let Some(rx) = tool_rx.as_mut() {
-                        while let Ok(more) = rx.try_recv() {
-                            calls.push(more);
-                        }
-                    }
-                    drop(tool_rx.take());
-                    drop(tool_guard.take());
-
-                    let tool_calls: Vec<ToolCall> = calls
-                        .iter()
-                        .map(|call| ToolCall {
-                            id: call.tool_call_id.clone(),
-                            kind: "function".to_string(),
-                            function: FunctionCall {
-                                name: call.name.clone(),
-                                arguments: encode_tool_arguments(&call.arguments),
-                            },
-                        })
-                        .collect();
-                    let call_ids: Vec<String> =
-                        calls.iter().map(|call| call.tool_call_id.clone()).collect();
-                    let usage = std::mem::take(&mut usage_acc).finish();
-                    let turn_id = uuid::Uuid::new_v4().simple().to_string();
-                    let mut expected_before = req.all_turns.clone();
-                    expected_before.push(ChatTurn {
-                        role: "assistant".to_string(),
-                        text: text.clone(),
-                        tool_calls: tool_calls.clone(),
-                        tool_call_id: None,
-                    });
-                    let suspended = SuspendedTurn {
-                        entry: entry.clone(),
-                        rpc_id,
-                        rpc,
-                        turn_lock,
-                        tool_call_ids: call_ids.clone(),
-                        expected_before,
-                        last_used: Instant::now(),
-                        cleanup,
+        let outcome = 'turn: loop {
+            let step = match batch.as_ref() {
+                Some(current) => {
+                    let deadline = if expected_tools.is_empty() {
+                        current.last_call_at + Duration::from_millis(TOOL_CALL_QUIET_WINDOW_MS)
+                    } else {
+                        current.started_at + Duration::from_millis(TOOL_CALL_BATCH_TIMEOUT_MS)
                     };
-                    tracing::debug!(
-                        session_id = %session_id,
-                        tool_calls = tool_calls.len(),
-                        "suspending prompt turn on MCP tool calls"
-                    );
-                    inner.insert_suspended(&turn_id, suspended, &call_ids);
-                    let send_result: Result<(), BridgeError> = async {
-                        send_event(&out, AgentEvent::ToolCalls(tool_calls)).await?;
-                        if let Some(usage) = usage {
-                            send_event(&out, AgentEvent::Usage(usage)).await?;
-                        }
-                        send_event(
-                            &out,
-                            AgentEvent::Done {
-                                finish_reason: "tool_calls".to_string(),
+                    let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
+                    if let Some(rx) = tool_rx.as_mut() {
+                        tokio::select! {
+                            biased;
+                            _ = sleep => DriveStep::BatchTimeout,
+                            incoming = rx.recv() => match incoming {
+                                Some(call) => DriveStep::Tool(call),
+                                None => DriveStep::ToolChannelClosed,
                             },
-                        )
-                        .await
+                            res = timeout(idle, rpc.next_json()) => {
+                                DriveStep::Upstream(map_timeout(res, idle))
+                            }
+                        }
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = sleep => DriveStep::BatchTimeout,
+                            res = timeout(idle, rpc.next_json()) => {
+                                DriveStep::Upstream(map_timeout(res, idle))
+                            }
+                        }
                     }
-                    .await;
-                    if let Err(err) = send_result {
-                        inner.remove_suspended(&turn_id);
-                        inner.tools.cancel_pending(&call_ids);
-                        return Err(err);
-                    }
-                    return Ok(());
                 }
-            }) else {
-                break;
+                None => {
+                    if let Some(rx) = tool_rx.as_mut() {
+                        tokio::select! {
+                            biased;
+                            incoming = rx.recv() => match incoming {
+                                Some(call) => DriveStep::Tool(call),
+                                None => DriveStep::ToolChannelClosed,
+                            },
+                            res = timeout(idle, rpc.next_json()) => {
+                                DriveStep::Upstream(map_timeout(res, idle))
+                            }
+                        }
+                    } else {
+                        DriveStep::Upstream(map_timeout(timeout(idle, rpc.next_json()).await, idle))
+                    }
+                }
             };
 
-            if let Some(guard) = tool_guard.as_ref() {
-                guard.focus();
-            }
-
-            if let Some(method) = msg.get("method").and_then(Value::as_str) {
-                if method == "session/update" {
-                    if msg
-                        .pointer("/params/sessionId")
-                        .and_then(Value::as_str)
-                        .is_some_and(|sid| sid != session_id)
+            match step {
+                DriveStep::ToolChannelClosed => {
+                    tool_rx = None;
+                    if let Some(current) = batch.take()
+                        && !current.calls.is_empty()
                     {
-                        continue;
+                        break 'turn TurnOutcome::Suspend(current.calls);
                     }
-                    if let Some(update) = msg.pointer("/params/update") {
-                        let kind = update
-                            .get("sessionUpdate")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        match kind {
-                            "agent_message_chunk" => {
-                                if let Some(delta) =
-                                    update.pointer("/content/text").and_then(Value::as_str)
-                                {
-                                    if !delta.is_empty() {
-                                        text.push_str(delta);
-                                        send_event(&out, AgentEvent::TextDelta(delta.to_string()))
-                                            .await?;
-                                    }
-                                }
+                    continue 'turn;
+                }
+                DriveStep::BatchTimeout => {
+                    if let Some(current) = batch.take()
+                        && !current.calls.is_empty()
+                    {
+                        break 'turn TurnOutcome::Suspend(current.calls);
+                    }
+                    continue 'turn;
+                }
+                DriveStep::Tool(call) => {
+                    let now = Instant::now();
+                    match batch.as_mut() {
+                        Some(current) => {
+                            current.calls.push(call);
+                            current.last_call_at = now;
+                        }
+                        None => {
+                            batch = Some(ToolBatch {
+                                calls: vec![call],
+                                started_at: now,
+                                last_call_at: now,
+                            });
+                        }
+                    }
+                    if let Some(guard) = tool_guard.as_ref() {
+                        guard.focus();
+                    }
+                    if tool_batch_ready(&batch, &expected_tools) {
+                        let current = batch.take().expect("ready tool batch");
+                        break 'turn TurnOutcome::Suspend(current.calls);
+                    }
+                    continue 'turn;
+                }
+                DriveStep::Upstream(result) => {
+                    let msg = match result {
+                        Ok(Some(msg)) => msg,
+                        Ok(None) => {
+                            cancel_batch_pending(inner, &mut batch);
+                            return Err(BridgeError::Protocol(
+                                "upstream prompt stream ended before the JSON-RPC response"
+                                    .to_string(),
+                            ));
+                        }
+                        Err(err) => {
+                            cancel_batch_pending(inner, &mut batch);
+                            return Err(err);
+                        }
+                    };
+
+                    if let Some(guard) = tool_guard.as_ref() {
+                        guard.focus();
+                    }
+
+                    if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                        if method == "session/update" {
+                            if msg
+                                .pointer("/params/sessionId")
+                                .and_then(Value::as_str)
+                                .is_some_and(|sid| sid != session_id)
+                            {
+                                continue 'turn;
                             }
-                            "agent_thought_chunk" => {
-                                if let Some(delta) =
-                                    update.pointer("/content/text").and_then(Value::as_str)
-                                {
-                                    if !delta.is_empty() {
-                                        send_event(
-                                            &out,
-                                            AgentEvent::ReasoningDelta(delta.to_string()),
-                                        )
-                                        .await?;
-                                    }
-                                }
-                            }
-                            "usage_update" => {
-                                if let Some(meta) = update.get("_meta") {
-                                    usage_acc.observe(meta);
-                                }
-                            }
-                            "interruption_request" => {
-                                let interruption_id = update
-                                    .get("interruptionId")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default()
-                                    .to_string();
-                                tracing::warn!(
-                                    session_id = %session_id,
-                                    interruption_id = %interruption_id,
-                                    "denying tool permission request"
-                                );
-                                let client = entry.client.clone();
-                                let sid = session_id.clone();
-                                tokio::spawn(async move {
-                                    let params = json!({
-                                        "sessionId": sid,
-                                        "toolCallId": interruption_id,
-                                        "decision": "deny"
-                                    });
-                                    if let Err(err) = client
-                                        .rpc_unary("_codebuddy.ai/resolveInterruption", params)
-                                        .await
-                                    {
-                                        tracing::warn!(error = %err, "failed to deny interruption");
-                                    }
-                                });
-                            }
-                            "session_end" => {
-                                let stop = update
-                                    .get("stopReason")
+                            if let Some(update) = msg.pointer("/params/update") {
+                                let kind = update
+                                    .get("sessionUpdate")
                                     .and_then(Value::as_str)
                                     .unwrap_or_default();
-                                if stop == "refusal" && refusal_message.is_none() {
-                                    refusal_message = update
-                                        .get("errorMessage")
-                                        .and_then(Value::as_str)
-                                        .map(str::to_string);
+                                match kind {
+                                    "agent_message_chunk" => {
+                                        if let Some(delta) =
+                                            update.pointer("/content/text").and_then(Value::as_str)
+                                        {
+                                            if !delta.is_empty() {
+                                                text.push_str(delta);
+                                                if let Err(err) = send_event(
+                                                    &out,
+                                                    AgentEvent::TextDelta(delta.to_string()),
+                                                )
+                                                .await
+                                                {
+                                                    cancel_batch_pending(inner, &mut batch);
+                                                    return Err(err);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    "agent_thought_chunk" => {
+                                        if let Some(delta) =
+                                            update.pointer("/content/text").and_then(Value::as_str)
+                                        {
+                                            if !delta.is_empty() {
+                                                if let Err(err) = send_event(
+                                                    &out,
+                                                    AgentEvent::ReasoningDelta(delta.to_string()),
+                                                )
+                                                .await
+                                                {
+                                                    cancel_batch_pending(inner, &mut batch);
+                                                    return Err(err);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    "usage_update" => {
+                                        if let Some(meta) = update.get("_meta") {
+                                            usage_acc.observe(meta);
+                                        }
+                                    }
+                                    "interruption_request" => {
+                                        let interruption_id = update
+                                            .get("interruptionId")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default()
+                                            .to_string();
+                                        tracing::warn!(
+                                            session_id = %session_id,
+                                            interruption_id = %interruption_id,
+                                            "denying tool permission request"
+                                        );
+                                        let client = entry.client.clone();
+                                        let sid = session_id.clone();
+                                        tokio::spawn(async move {
+                                            let params = json!({
+                                                "sessionId": sid,
+                                                "toolCallId": interruption_id,
+                                                "decision": "deny"
+                                            });
+                                            if let Err(err) = client
+                                                .rpc_unary(
+                                                    "_codebuddy.ai/resolveInterruption",
+                                                    params,
+                                                )
+                                                .await
+                                            {
+                                                tracing::warn!(
+                                                    error = %err,
+                                                    "failed to deny interruption"
+                                                );
+                                            }
+                                        });
+                                    }
+                                    "session_end" => {
+                                        let stop = update
+                                            .get("stopReason")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default();
+                                        if stop == "refusal" && refusal_message.is_none() {
+                                            refusal_message = update
+                                                .get("errorMessage")
+                                                .and_then(Value::as_str)
+                                                .map(str::to_string);
+                                        }
+                                    }
+                                    "tool_call" => {
+                                        if let Some((tc_id, short_name)) =
+                                            expected_tool_from_update(update, &req.tools)
+                                            && !expected_tools
+                                                .iter()
+                                                .any(|(existing, _)| existing == &tc_id)
+                                        {
+                                            expected_tools.push((tc_id, short_name));
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
-                            _ => {}
+                        } else {
+                            tracing::debug!(method, "ignoring ACP notification");
                         }
+                        if tool_batch_ready(&batch, &expected_tools) {
+                            let current = batch.take().expect("ready tool batch");
+                            break 'turn TurnOutcome::Suspend(current.calls);
+                        }
+                        continue 'turn;
                     }
-                } else {
-                    tracing::debug!(method, "ignoring ACP notification");
-                }
-                continue;
-            }
 
-            if msg.get("id").and_then(Value::as_u64) == Some(rpc_id) {
-                if let Some(err) = msg.get("error") {
-                    let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32000);
-                    let message = err
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown ACP error")
-                        .to_string();
-                    return Err(BridgeError::Acp { code, message });
-                }
-                let result = msg.get("result").cloned().unwrap_or(Value::Null);
-                let stop_reason = result
-                    .get("stopReason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("end_turn");
-                let error_message = result
-                    .get("errorMessage")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .or_else(|| {
-                        result
-                            .pointer("/_meta/codebuddy.ai~1errorMessage")
+                    if msg.get("id").and_then(Value::as_u64) == Some(rpc_id) {
+                        // The prompt is done upstream; never leave collected MCP
+                        // handlers waiting on oneshots that will never resolve.
+                        cancel_batch_pending(inner, &mut batch);
+                        if let Some(err) = msg.get("error") {
+                            let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32000);
+                            let message = err
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown ACP error")
+                                .to_string();
+                            return Err(BridgeError::Acp { code, message });
+                        }
+                        let result = msg.get("result").cloned().unwrap_or(Value::Null);
+                        let stop_reason = result
+                            .get("stopReason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("end_turn");
+                        let error_message = result
+                            .get("errorMessage")
                             .and_then(Value::as_str)
                             .map(str::to_string)
-                    });
-                let finish_raw = result
-                    .pointer("/_meta/codebuddy.ai~1finishReason")
-                    .and_then(Value::as_str);
-                if stop_reason == "refusal" {
-                    if let Some(raw) = error_message.or(refusal_message) {
-                        tracing::debug!(session_id = %session_id, error = %raw, "upstream refused prompt");
-                        return Err(classify_refusal(&raw));
+                            .or_else(|| {
+                                result
+                                    .pointer("/_meta/codebuddy.ai~1errorMessage")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string)
+                            });
+                        let finish_raw = result
+                            .pointer("/_meta/codebuddy.ai~1finishReason")
+                            .and_then(Value::as_str);
+                        if stop_reason == "refusal" {
+                            if let Some(raw) = error_message.or(refusal_message) {
+                                tracing::debug!(session_id = %session_id, error = %raw, "upstream refused prompt");
+                                return Err(classify_refusal(&raw));
+                            }
+                        }
+                        finish_reason = Some(map_finish_reason(stop_reason, finish_raw));
+                        break 'turn TurnOutcome::Completed;
+                    }
+
+                    if tool_batch_ready(&batch, &expected_tools) {
+                        let current = batch.take().expect("ready tool batch");
+                        break 'turn TurnOutcome::Suspend(current.calls);
                     }
                 }
-                finish_reason = Some(map_finish_reason(stop_reason, finish_raw));
-                done = true;
-                break;
             }
-        }
+        };
 
-        if !done {
-            return Err(BridgeError::Protocol(
-                "upstream prompt stream ended before the JSON-RPC response".to_string(),
-            ));
+        if let TurnOutcome::Suspend(calls) = outcome {
+            let calls = reorder_batch_calls(calls, &expected_tools);
+            drop(tool_rx.take());
+            drop(tool_guard.take());
+
+            let tool_calls: Vec<ToolCall> = calls
+                .iter()
+                .map(|call| ToolCall {
+                    id: call.tool_call_id.clone(),
+                    kind: "function".to_string(),
+                    function: FunctionCall {
+                        name: call.name.clone(),
+                        arguments: encode_tool_arguments(&call.arguments),
+                    },
+                })
+                .collect();
+            let call_ids: Vec<String> =
+                calls.iter().map(|call| call.tool_call_id.clone()).collect();
+            let usage = std::mem::take(&mut usage_acc).finish();
+            let turn_id = uuid::Uuid::new_v4().simple().to_string();
+            let mut expected_before = req.all_turns.clone();
+            expected_before.push(ChatTurn {
+                role: "assistant".to_string(),
+                text: text.clone(),
+                tool_calls: tool_calls.clone(),
+                tool_call_id: None,
+            });
+            let suspended = SuspendedTurn {
+                entry: entry.clone(),
+                rpc_id,
+                rpc,
+                turn_lock,
+                tool_call_ids: call_ids.clone(),
+                expected_before,
+                last_used: Instant::now(),
+                cleanup,
+            };
+            tracing::debug!(
+                session_id = %session_id,
+                tool_calls = tool_calls.len(),
+                "suspending prompt turn on MCP tool calls"
+            );
+            inner.insert_suspended(&turn_id, suspended, &call_ids);
+            let send_result: Result<(), BridgeError> = async {
+                send_event(&out, AgentEvent::ToolCalls(tool_calls)).await?;
+                if let Some(usage) = usage {
+                    send_event(&out, AgentEvent::Usage(usage)).await?;
+                }
+                send_event(
+                    &out,
+                    AgentEvent::Done {
+                        finish_reason: "tool_calls".to_string(),
+                    },
+                )
+                .await
+            }
+            .await;
+            if let Err(err) = send_result {
+                inner.remove_suspended(&turn_id);
+                inner.tools.cancel_pending(&call_ids);
+                return Err(err);
+            }
+            return Ok(());
         }
 
         {
@@ -1154,6 +1270,122 @@ impl CodeBuddyBackend {
 enum DriveStep {
     Upstream(Result<Option<Value>, BridgeError>),
     Tool(IncomingToolCall),
+    ToolChannelClosed,
+    BatchTimeout,
+}
+
+enum TurnOutcome {
+    Completed,
+    Suspend(Vec<IncomingToolCall>),
+}
+
+struct ToolBatch {
+    calls: Vec<IncomingToolCall>,
+    started_at: Instant,
+    last_call_at: Instant,
+}
+
+fn tool_batch_ready(batch: &Option<ToolBatch>, expected: &[(String, String)]) -> bool {
+    batch
+        .as_ref()
+        .is_some_and(|b| !expected.is_empty() && b.calls.len() >= expected.len())
+}
+
+fn cancel_batch_pending(inner: &Inner, batch: &mut Option<ToolBatch>) {
+    if let Some(current) = batch.take() {
+        let ids: Vec<String> = current
+            .calls
+            .iter()
+            .map(|call| call.tool_call_id.clone())
+            .collect();
+        if !ids.is_empty() {
+            inner.tools.cancel_pending(&ids);
+        }
+    }
+}
+
+/// Order matched calls by announced `expected_tools` order, keeping unmatched
+/// calls in their original arrival order at the end.
+fn reorder_batch_calls(
+    calls: Vec<IncomingToolCall>,
+    expected: &[(String, String)],
+) -> Vec<IncomingToolCall> {
+    if expected.is_empty() || calls.len() <= 1 {
+        return calls;
+    }
+    let mut slots: Vec<Option<IncomingToolCall>> = calls.into_iter().map(Some).collect();
+    let mut ordered = Vec::with_capacity(slots.len());
+    for (_, short_name) in expected {
+        let found = slots
+            .iter_mut()
+            .find(|s| s.as_ref().is_some_and(|c| &c.name == short_name));
+        if let Some(call) = found.and_then(Option::take) {
+            ordered.push(call);
+        }
+    }
+    for remaining in slots.into_iter().flatten() {
+        ordered.push(remaining);
+    }
+    ordered
+}
+
+fn bridge_tool_short_name(raw_name: &str, tools: &[ToolDefinition]) -> Option<String> {
+    if let Some(short) = raw_name.strip_prefix(MCP_BRIDGE_TOOL_PREFIX) {
+        if short.is_empty() {
+            return None;
+        }
+        if tools.is_empty() || tools.iter().any(|tool| tool.function.name == short) {
+            return Some(short.to_string());
+        }
+        return None;
+    }
+    if tools.iter().any(|tool| tool.function.name == raw_name) {
+        return Some(raw_name.to_string());
+    }
+    None
+}
+
+/// Extract `(upstream toolCallId, short bridge tool name)` from an ACP
+/// `session/update` payload if it announces a non-terminal bridge tool call.
+fn expected_tool_from_update(update: &Value, tools: &[ToolDefinition]) -> Option<(String, String)> {
+    if update.get("sessionUpdate").and_then(Value::as_str) != Some("tool_call") {
+        return None;
+    }
+    let tool_call_id = update
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?;
+    if matches!(
+        update.get("status").and_then(Value::as_str),
+        Some("completed" | "failed")
+    ) {
+        return None;
+    }
+    if update
+        .pointer("/_meta/codebuddy.ai~1isHistoryReplay")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let raw_name = update
+        .pointer("/_meta/codebuddy.ai~1toolName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            update
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            update
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })?;
+    let short_name = bridge_tool_short_name(raw_name, tools)?;
+    Some((tool_call_id.to_string(), short_name))
 }
 
 fn map_timeout<T>(
@@ -1634,5 +1866,165 @@ mod tests {
         let mut changed = drifted;
         changed[1] = turn("assistant", "different");
         assert!(!history_matches(&stored, &changed));
+    }
+
+    fn catalog_tools() -> Vec<ToolDefinition> {
+        serde_json::from_value(json!([
+            { "type": "function", "function": { "name": "Read" } },
+            { "type": "function", "function": { "name": "Grep" } }
+        ]))
+        .unwrap()
+    }
+
+    #[test]
+    fn bridge_tool_short_name_resolves_prefix_and_catalog() {
+        let tools = catalog_tools();
+        assert_eq!(
+            bridge_tool_short_name("mcp__bridge__Read", &tools),
+            Some("Read".to_string())
+        );
+        assert_eq!(bridge_tool_short_name("mcp__bridge__Unknown", &tools), None);
+        assert_eq!(
+            bridge_tool_short_name("mcp__bridge__Unknown", &[]),
+            Some("Unknown".to_string())
+        );
+        assert_eq!(bridge_tool_short_name("mcp__bridge__", &[]), None);
+        assert_eq!(
+            bridge_tool_short_name("Read", &tools),
+            Some("Read".to_string())
+        );
+        assert_eq!(bridge_tool_short_name("Bash", &tools), None);
+        assert_eq!(bridge_tool_short_name("mcp__other__Read", &tools), None);
+    }
+
+    #[test]
+    fn expected_tool_update_filters_non_announcing_and_terminal_items() {
+        let tools = catalog_tools();
+        assert_eq!(
+            expected_tool_from_update(
+                &json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t1", "title": "mcp__bridge__Read" }),
+                &tools
+            ),
+            None
+        );
+        assert_eq!(
+            expected_tool_from_update(
+                &json!({ "sessionUpdate": "tool_call", "toolCallId": "", "title": "mcp__bridge__Read" }),
+                &tools
+            ),
+            None
+        );
+        for status in ["completed", "failed"] {
+            assert_eq!(
+                expected_tool_from_update(
+                    &json!({ "sessionUpdate": "tool_call", "toolCallId": "t1", "status": status, "title": "mcp__bridge__Read" }),
+                    &tools
+                ),
+                None
+            );
+        }
+        assert_eq!(
+            expected_tool_from_update(
+                &json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "t1",
+                    "status": "pending",
+                    "title": "mcp__bridge__Read",
+                    "_meta": { "codebuddy.ai/isHistoryReplay": true }
+                }),
+                &tools
+            ),
+            None
+        );
+        assert_eq!(
+            expected_tool_from_update(
+                &json!({ "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Bash" }),
+                &tools
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn expected_tool_update_extracts_name_in_priority_order() {
+        let tools = catalog_tools();
+        // Real CodeBuddy early streaming preview.
+        assert_eq!(
+            expected_tool_from_update(
+                &json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "t1",
+                    "title": "mcp__bridge__Read",
+                    "status": "in_progress",
+                    "rawInput": {},
+                    "_meta": { "codebuddy.ai/toolName": "mcp__bridge__Read" }
+                }),
+                &tools
+            ),
+            Some(("t1".to_string(), "Read".to_string()))
+        );
+        // Complete arguments update: _meta toolName wins over short title.
+        assert_eq!(
+            expected_tool_from_update(
+                &json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "t1",
+                    "title": "Read",
+                    "status": "pending",
+                    "_meta": { "codebuddy.ai/toolName": "mcp__bridge__Read" }
+                }),
+                &tools
+            ),
+            Some(("t1".to_string(), "Read".to_string()))
+        );
+        // Fallback to `name` then `title` when `_meta` toolName is missing.
+        assert_eq!(
+            expected_tool_from_update(
+                &json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "t2",
+                    "name": "mcp__bridge__Grep",
+                    "title": "Read",
+                    "status": "pending"
+                }),
+                &tools
+            ),
+            Some(("t2".to_string(), "Grep".to_string()))
+        );
+        assert_eq!(
+            expected_tool_from_update(
+                &json!({ "sessionUpdate": "tool_call", "toolCallId": "t3", "title": "Read" }),
+                &tools
+            ),
+            Some(("t3".to_string(), "Read".to_string()))
+        );
+    }
+
+    #[test]
+    fn reorder_batch_calls_follows_expected_order_and_keeps_extras() {
+        let calls = vec![
+            IncomingToolCall {
+                tool_call_id: "c1".to_string(),
+                name: "Grep".to_string(),
+                arguments: json!({ "pattern": "x" }),
+            },
+            IncomingToolCall {
+                tool_call_id: "c2".to_string(),
+                name: "Read".to_string(),
+                arguments: json!({ "file_path": "a" }),
+            },
+            IncomingToolCall {
+                tool_call_id: "c3".to_string(),
+                name: "Read".to_string(),
+                arguments: json!({ "file_path": "b" }),
+            },
+        ];
+        let expected = vec![
+            ("t1".to_string(), "Read".to_string()),
+            ("t2".to_string(), "Grep".to_string()),
+        ];
+        let ordered = reorder_batch_calls(calls, &expected);
+        let ids: Vec<&str> = ordered.iter().map(|c| c.tool_call_id.as_str()).collect();
+        assert_eq!(ids, vec!["c2", "c1", "c3"]);
     }
 }

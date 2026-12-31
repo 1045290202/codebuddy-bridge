@@ -29,6 +29,7 @@ struct MockState {
     mcp_url: Mutex<Option<String>>,
     mcp_urls: Mutex<Vec<String>>,
     mcp_tools: Mutex<Vec<String>>,
+    mcp_readonly_hints: Mutex<Vec<bool>>,
     last_mcp_result: Mutex<Option<Value>>,
     cancels: Mutex<Vec<String>>,
     hang_session_new: bool,
@@ -47,6 +48,7 @@ impl Default for MockState {
             mcp_url: Mutex::new(None),
             mcp_urls: Mutex::new(Vec::new()),
             mcp_tools: Mutex::new(Vec::new()),
+            mcp_readonly_hints: Mutex::new(Vec::new()),
             last_mcp_result: Mutex::new(None),
             cancels: Mutex::new(Vec::new()),
             hang_session_new: false,
@@ -204,6 +206,21 @@ async fn mock_acp(
                                         .collect()
                                 })
                                 .unwrap_or_default();
+                            let hints: Vec<bool> = value
+                                .pointer("/result/tools")
+                                .and_then(Value::as_array)
+                                .map(|tools| {
+                                    tools
+                                        .iter()
+                                        .map(|tool| {
+                                            tool.pointer("/annotations/readOnlyHint")
+                                                .and_then(Value::as_bool)
+                                                .unwrap_or(false)
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            *state.mcp_readonly_hints.lock().unwrap() = hints;
                             *state.mcp_tools.lock().unwrap() = names;
                         }
                     }
@@ -700,6 +717,7 @@ async fn stream_tool_call_round_trip() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(mcp_tools, vec!["Read".to_string()]);
+    assert_eq!(mock.mcp_readonly_hints.lock().unwrap().as_slice(), &[true]);
     assert_eq!(mock.session_news.load(Ordering::SeqCst), 1);
     assert_eq!(mock.prompts.load(Ordering::SeqCst), 1);
 

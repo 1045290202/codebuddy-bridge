@@ -792,7 +792,94 @@ mod tests {
                         tokio::time::sleep(Duration::from_millis(250)).await;
                     }
 
-                    if text.contains("tool-call")
+                    if text.contains("parallel-preview")
+                        && let Some(mcp_url) = mcp_url
+                    {
+                        for update in [
+                            json!({
+                                "sessionUpdate": "tool_call", "toolCallId": "upstream-tc-read",
+                                "title": "mcp__bridge__Read", "status": "in_progress", "rawInput": {},
+                                "_meta": { "codebuddy.ai/toolName": "mcp__bridge__Read" }
+                            }),
+                            json!({
+                                "sessionUpdate": "tool_call", "toolCallId": "upstream-tc-read",
+                                "title": "Read", "status": "pending", "rawInput": { "file_path": "late.txt" },
+                                "_meta": { "codebuddy.ai/toolName": "mcp__bridge__Read", "codebuddy.ai/toolArgumentsComplete": true }
+                            }),
+                            json!({
+                                "sessionUpdate": "tool_call", "toolCallId": "upstream-tc-grep",
+                                "title": "mcp__bridge__Grep", "status": "in_progress", "rawInput": {},
+                                "_meta": { "codebuddy.ai/toolName": "mcp__bridge__Grep" }
+                            }),
+                            json!({
+                                "sessionUpdate": "tool_call", "toolCallId": "upstream-tc-grep",
+                                "title": "Grep", "status": "pending", "rawInput": { "pattern": "needle" },
+                                "_meta": { "codebuddy.ai/toolName": "mcp__bridge__Grep", "codebuddy.ai/toolArgumentsComplete": true }
+                            }),
+                        ] {
+                            yield Ok(Event::default().event("message").data(json!({
+                                "jsonrpc": "2.0", "method": "session/update",
+                                "params": { "sessionId": sid, "update": update }
+                            }).to_string()));
+                        }
+
+                        let http = reqwest::Client::new();
+                        // Grep arrives immediately (before Read), Read arrives at ~200ms
+                        // (well beyond the old 80ms grace window). Expected preview order
+                        // is [Read, Grep], so suspension must collect both and reorder.
+                        let grep_task = tokio::spawn({
+                            let mcp_url = mcp_url.clone();
+                            let http = http.clone();
+                            async move {
+                                post_mock_mcp_call(&http, &mcp_url, 101, "Grep", json!({ "pattern": "needle" })).await
+                            }
+                        });
+                        let read_task = tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            post_mock_mcp_call(&http, &mcp_url, 102, "Read", json!({ "file_path": "late.txt" })).await
+                        });
+                        let grep_resp = grep_task.await.unwrap();
+                        let read_resp = read_task.await.unwrap();
+                        assert!(grep_resp.get("error").is_none(), "grep MCP call failed: {grep_resp}");
+                        assert!(read_resp.get("error").is_none(), "read MCP call failed: {read_resp}");
+                        let grep_text = grep_resp.pointer("/result/content/0/text").and_then(Value::as_str).unwrap_or("");
+                        let read_text = read_resp.pointer("/result/content/0/text").and_then(Value::as_str).unwrap_or("");
+                        yield Ok(Event::default().event("message").data(json!({
+                            "jsonrpc": "2.0", "method": "session/update",
+                            "params": { "sessionId": sid, "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": format!("parallel-saw:read={read_text};grep={grep_text}") }
+                            } }
+                        }).to_string()));
+                    } else if text.contains("parallel-no-preview")
+                        && let Some(mcp_url) = mcp_url
+                    {
+                        let http = reqwest::Client::new();
+                        let first_task = tokio::spawn({
+                            let mcp_url = mcp_url.clone();
+                            let http = http.clone();
+                            async move {
+                                post_mock_mcp_call(&http, &mcp_url, 201, "Read", json!({ "file_path": "first.txt" })).await
+                            }
+                        });
+                        let second_task = tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                            post_mock_mcp_call(&http, &mcp_url, 202, "Read", json!({ "file_path": "second.txt" })).await
+                        });
+                        let first_resp = first_task.await.unwrap();
+                        let second_resp = second_task.await.unwrap();
+                        assert!(first_resp.get("error").is_none());
+                        assert!(second_resp.get("error").is_none());
+                        let t1 = first_resp.pointer("/result/content/0/text").and_then(Value::as_str).unwrap_or("");
+                        let t2 = second_resp.pointer("/result/content/0/text").and_then(Value::as_str).unwrap_or("");
+                        yield Ok(Event::default().event("message").data(json!({
+                            "jsonrpc": "2.0", "method": "session/update",
+                            "params": { "sessionId": sid, "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": format!("quiet-saw:{t1}|{t2}") }
+                            } }
+                        }).to_string()));
+                    } else if text.contains("tool-call")
                         && let Some(mcp_url) = mcp_url
                     {
                         let http = reqwest::Client::new();
@@ -966,6 +1053,145 @@ mod tests {
         }
         assert_eq!(finish, "tool_calls");
         (call.expect("expected tool call"), finish)
+    }
+
+    async fn post_mock_mcp_call(
+        http: &reqwest::Client,
+        mcp_url: &str,
+        id: u64,
+        name: &str,
+        arguments: Value,
+    ) -> Value {
+        http.post(mcp_url)
+            .json(&json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    fn make_parallel_tools_req(system: &str, body_messages: Vec<Value>) -> ChatRequest {
+        let mut messages = vec![json!({ "role": "system", "content": system })];
+        messages.extend(body_messages);
+        let body = json!({
+            "model": "minimax-m4",
+            "stream": true,
+            "messages": messages,
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "Read",
+                        "parameters": { "type": "object", "properties": { "file_path": { "type": "string" } } }
+                    }
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "Grep",
+                        "parameters": { "type": "object", "properties": { "pattern": { "type": "string" } } }
+                    }
+                }
+            ]
+        });
+        let parsed: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        normalize_request(parsed, "minimax-m4").unwrap()
+    }
+
+    async fn drain_tool_calls_vec(
+        mut stream: BoxStream<'static, Result<AgentEvent, BridgeError>>,
+    ) -> (Vec<Vec<crate::openai::ToolCall>>, String) {
+        let mut batches = Vec::new();
+        let mut finish = String::new();
+        while let Some(item) = stream.next().await {
+            match item.unwrap() {
+                AgentEvent::ToolCalls(calls) => batches.push(calls),
+                AgentEvent::Done { finish_reason } => finish = finish_reason,
+                _ => {}
+            }
+        }
+        (batches, finish)
+    }
+
+    #[tokio::test]
+    async fn parallel_tool_calls_collected_beyond_80ms_and_resumed() {
+        let pool = spawn_test_pool(1, Duration::from_secs(10)).await;
+        let sys = "You are an agent for Qoder";
+        let req = make_parallel_tools_req(
+            sys,
+            vec![json!({ "role": "user", "content": "parallel-preview now" })],
+        );
+        let (batches, finish) = drain_tool_calls_vec(pool.router.chat(req)).await;
+        assert_eq!(finish, "tool_calls");
+        assert_eq!(batches.len(), 1, "expected a single ToolCalls batch");
+        let calls = &batches[0];
+        assert_eq!(calls.len(), 2, "both parallel calls must be in one batch");
+        // Ordered by announced preview order [Read, Grep] despite Grep arriving first.
+        assert_eq!(calls[0].function.name, "Read");
+        assert_eq!(calls[0].function.arguments, "{\"file_path\":\"late.txt\"}");
+        assert_eq!(calls[1].function.name, "Grep");
+        assert_eq!(calls[1].function.arguments, "{\"pattern\":\"needle\"}");
+
+        let msgs = vec![
+            json!({ "role": "user", "content": "parallel-preview now" }),
+            json!({ "role": "assistant", "content": "", "tool_calls": [
+                serde_json::to_value(&calls[0]).unwrap(),
+                serde_json::to_value(&calls[1]).unwrap(),
+            ] }),
+            json!({ "role": "tool", "tool_call_id": calls[0].id, "content": "RESULT_READ_LATE" }),
+            json!({ "role": "tool", "tool_call_id": calls[1].id, "content": "RESULT_GREP_FIRST" }),
+        ];
+        let resume_req = make_parallel_tools_req(sys, msgs);
+        assert_eq!(resume_req.tool_results.len(), 2);
+        let out = drain_text(pool.router.chat(resume_req)).await;
+        assert!(out.contains("parallel-saw:"), "got {out}");
+        assert!(out.contains("RESULT_READ_LATE"), "got {out}");
+        assert!(out.contains("RESULT_GREP_FIRST"), "got {out}");
+
+        let lanes = pool.lanes.lock().unwrap();
+        assert_eq!(lanes.len(), 1, "resume must reuse the suspended lane");
+        assert_eq!(lanes[0].session_news.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            lanes[0].prompt_count.load(Ordering::SeqCst),
+            1,
+            "resume must continue the original session/prompt SSE stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn parallel_tool_calls_without_preview_uses_quiet_window() {
+        let pool = spawn_test_pool(1, Duration::from_secs(10)).await;
+        let sys = "You are an agent for Qoder";
+        let req = make_parallel_tools_req(
+            sys,
+            vec![json!({ "role": "user", "content": "parallel-no-preview now" })],
+        );
+        let (batches, finish) = drain_tool_calls_vec(pool.router.chat(req)).await;
+        assert_eq!(finish, "tool_calls");
+        assert_eq!(batches.len(), 1, "quiet window must group both calls once");
+        assert_eq!(batches[0].len(), 2);
+
+        let calls = &batches[0];
+        let msgs = vec![
+            json!({ "role": "user", "content": "parallel-no-preview now" }),
+            json!({ "role": "assistant", "content": "", "tool_calls": [
+                serde_json::to_value(&calls[0]).unwrap(),
+                serde_json::to_value(&calls[1]).unwrap(),
+            ] }),
+            json!({ "role": "tool", "tool_call_id": calls[0].id, "content": "QUIET_ONE" }),
+            json!({ "role": "tool", "tool_call_id": calls[1].id, "content": "QUIET_TWO" }),
+        ];
+        let out = drain_text(pool.router.chat(make_parallel_tools_req(sys, msgs))).await;
+        assert!(out.contains("quiet-saw:"), "got {out}");
+        assert!(
+            out.contains("QUIET_ONE") && out.contains("QUIET_TWO"),
+            "got {out}"
+        );
     }
 
     #[tokio::test]
