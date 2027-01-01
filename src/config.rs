@@ -70,6 +70,7 @@ pub struct CodeBuddyConfig {
     pub use_harness_system_prompt: bool,
     /// Soft cap on retained idle warm serve lanes. Active and tool-suspended
     /// sessions always get exclusive lanes and are never evicted to meet it.
+    /// Only lanes idle for more than 60 seconds are evicted past the cap.
     pub max_upstreams: usize,
     /// Skip the built-in plugin marketplace.
     pub skip_builtin_marketplace: bool,
@@ -106,7 +107,7 @@ impl Default for CodeBuddyConfig {
             strip_builtin_prompt: true,
             system_prompt: String::new(),
             use_harness_system_prompt: true,
-            max_upstreams: 4,
+            max_upstreams: 16,
             skip_builtin_marketplace: true,
             cwd: PathBuf::from("."),
             disable_tools: true,
@@ -373,7 +374,7 @@ base_url = "http://127.0.0.1:9000"
         assert_eq!(cfg.codebuddy.setting_sources, "none");
         assert!(cfg.codebuddy.skip_builtin_marketplace);
         assert!(cfg.codebuddy.use_harness_system_prompt);
-        assert_eq!(cfg.codebuddy.max_upstreams, 4);
+        assert_eq!(cfg.codebuddy.max_upstreams, 16);
         assert!(cfg.codebuddy.routes_system_prompts());
         assert_eq!(cfg.codebuddy.effective_system_prompt(), " ");
 

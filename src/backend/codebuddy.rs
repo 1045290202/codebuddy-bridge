@@ -144,13 +144,15 @@ impl CodeBuddyBackend {
         }
     }
 
-    /// Non-blocking continuation claim: succeeds only when the lane is idle,
-    /// clean, and its current session matches `req` affinity and history.
+    /// Non-blocking continuation claim for a pure user turn: succeeds only when
+    /// the lane is idle, clean, and its current session matches `req` affinity
+    /// and history. Tool results must resume a suspended turn (or fall back to
+    /// fresh history import) so tool outputs are never dropped.
     pub(crate) fn try_claim_continuation(
         &self,
         req: &ChatRequest,
     ) -> Option<(Arc<SessionEntry>, OwnedMutexGuard<()>)> {
-        if req.tool_results.is_empty() {
+        if !req.tool_results.is_empty() {
             return None;
         }
         let guard = self.inner.turn_lock.clone().try_lock_owned().ok()?;
@@ -191,6 +193,26 @@ impl CodeBuddyBackend {
         Some(guard)
     }
 
+    /// Non-blocking fresh-session claim on an idle lane that does not currently
+    /// own a live session. Lanes hosting another conversation's session are
+    /// never rebound, so that conversation keeps its native ACP session.
+    pub(crate) fn try_claim_blank_fresh(&self) -> Option<OwnedMutexGuard<()>> {
+        let guard = self.inner.turn_lock.clone().try_lock_owned().ok()?;
+        if self.has_suspended_turns() {
+            return None;
+        }
+        if self
+            .inner
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            return None;
+        }
+        Some(guard)
+    }
+
     /// Claim the lane lock for lane retirement; never disturbs suspended turns.
     pub(crate) fn try_lock_clean_idle(&self) -> Option<OwnedMutexGuard<()>> {
         self.try_claim_fresh()
@@ -203,7 +225,19 @@ impl CodeBuddyBackend {
     async fn prepare_fresh(
         &self,
         req: &ChatRequest,
+        reason: &'static str,
     ) -> Result<(Arc<SessionEntry>, Vec<Value>), BridgeError> {
+        if req.messages_before.is_empty() && req.tool_results.is_empty() {
+            tracing::debug!(reason, model = %req.model, "preparing fresh CodeBuddy session");
+        } else {
+            tracing::warn!(
+                reason,
+                model = %req.model,
+                history_turns = req.messages_before.len(),
+                tool_results = req.tool_results.len(),
+                "rebuilding non-empty client history into a fresh CodeBuddy prompt"
+            );
+        }
         self.inner
             .session
             .lock()
@@ -379,8 +413,8 @@ impl CodeBuddyBackend {
                 )
                 .await
             }
-            LaneWork::Fresh { guard } => {
-                let (entry, blocks) = self.prepare_fresh(&req).await?;
+            LaneWork::Fresh { guard, reason } => {
+                let (entry, blocks) = self.prepare_fresh(&req, reason).await?;
                 self.start_turn_with(&req, entry, guard, blocks, true, out)
                     .await
             }
@@ -470,7 +504,7 @@ impl CodeBuddyBackend {
                     .await;
             }
         }
-        let (entry, blocks) = self.prepare_fresh(req).await?;
+        let (entry, blocks) = self.prepare_fresh(req, "direct_fallback").await?;
         self.start_turn_with(req, entry, guard, blocks, true, out)
             .await
     }
@@ -505,6 +539,7 @@ impl CodeBuddyBackend {
                 rpc,
                 turn_lock: guard,
                 cleanup,
+                fresh,
             },
             out,
         )
@@ -566,6 +601,7 @@ impl CodeBuddyBackend {
                 rpc,
                 turn_lock,
                 cleanup,
+                fresh: false,
             },
             out,
         )
@@ -593,6 +629,7 @@ pub(crate) enum LaneWork {
     },
     Fresh {
         guard: OwnedMutexGuard<()>,
+        reason: &'static str,
     },
     Resume(Box<SuspendedTurn>),
 }
@@ -676,6 +713,7 @@ struct TurnState {
     rpc: RpcStream,
     turn_lock: OwnedMutexGuard<()>,
     cleanup: TurnGuard,
+    fresh: bool,
 }
 
 impl Inner {
@@ -862,6 +900,7 @@ impl CodeBuddyBackend {
             mut rpc,
             turn_lock,
             mut cleanup,
+            fresh,
         } = turn;
         let inner = &self.inner;
         let session_id = entry.session_id.clone();
@@ -1229,6 +1268,38 @@ impl CodeBuddyBackend {
                 inner.tools.cancel_pending(&call_ids);
                 return Err(err);
             }
+            return Ok(());
+        }
+
+        if fresh && looks_like_fabricated_tool_script(&text) {
+            tracing::warn!(
+                session_id = %session_id,
+                chars = text.len(),
+                stream = req.stream,
+                "fresh CodeBuddy session emitted tool calls as plain text instead of MCP calls; discarding session"
+            );
+            if !req.stream {
+                // Leave cleanup armed: TurnGuard clears session binding, marks the
+                // lane poisoned and sends session/cancel for immediate retirement.
+                return Err(BridgeError::UpstreamUnavailable(
+                    "upstream emitted scripted tool calls in plain text; session discarded".into(),
+                ));
+            }
+            // Streaming deltas were already forwarded: close out cleanly without
+            // persisting the fabricated turn, and poison the lane so the router
+            // retires the whole process as soon as this stream ends.
+            inner.poisoned.store(true, Ordering::SeqCst);
+            cleanup.disarm();
+            if let Some(usage) = usage_acc.finish() {
+                send_event(&out, AgentEvent::Usage(usage)).await?;
+            }
+            send_event(
+                &out,
+                AgentEvent::Done {
+                    finish_reason: finish_reason.unwrap_or_else(|| "stop".to_string()),
+                },
+            )
+            .await?;
             return Ok(());
         }
 
@@ -1659,8 +1730,27 @@ fn build_fresh_blocks(req: &ChatRequest, embed_system_prompt: bool) -> Vec<Value
     blocks
 }
 
+/// Conservative detector for the legacy script-continuation failure mode:
+/// an assistant reply ending in ` [tool_calls: name(...)]` or followed by a
+/// fabricated `Tool: [call_...]` result line. Inline markdown code spans do not
+/// end with a bare closing bracket and do not match.
+fn looks_like_fabricated_tool_script(text: &str) -> bool {
+    let trimmed = text.trim_end();
+    if !trimmed.contains(" [tool_calls:") {
+        return false;
+    }
+    if trimmed.contains("\nTool: [call_") || trimmed.contains("\nTool: [") {
+        return true;
+    }
+    trimmed.ends_with(")]") || trimmed.ends_with("}]")
+}
+
 /// Render a fresh CodeBuddy prompt from system text, history and an optional
 /// current user message. `None` continues right after trailing tool results.
+///
+/// Escape hatch only: history is serialized as a JSON data block inside explicit
+/// tags rather than a `User:`/`Assistant:`/`Tool:` dialogue script, so models do
+/// not continue the script by emitting fake tool calls and fake tool results.
 pub fn render_fresh_prompt(
     embed_system: bool,
     system_text: &str,
@@ -1679,45 +1769,50 @@ pub fn render_fresh_prompt(
         }
     }
     let mut out = if last_user.is_some() {
-        String::from("Continue the conversation below. Reply only to the last user message.\n\n")
+        String::from("Continue the conversation below. Reply only to the latest user message.\n\n")
     } else {
-        String::from("Continue the conversation below from the latest tool results.\n\n")
+        String::from(
+            "Continue the conversation from the latest tool results in the prior transcript.\n\n",
+        )
     };
     if embed_system && !system_text.is_empty() {
         out.push_str("[System Instructions]\n");
         out.push_str(system_text);
         out.push_str("\n\n");
     }
-    out.push_str("[Conversation History]\n");
-    for turn in history {
-        let label = match turn.role.as_str() {
-            "user" => "User",
-            "assistant" => "Assistant",
-            "tool" => "Tool",
-            other => other,
-        };
-        out.push_str(label);
-        out.push_str(": ");
-        if turn.role == "tool" {
-            if let Some(id) = &turn.tool_call_id {
-                out.push('[');
-                out.push_str(id);
-                out.push_str("] ");
+    let transcript: Vec<Value> = history
+        .iter()
+        .map(|turn| {
+            let mut item = json!({ "role": turn.role, "content": turn.text });
+            if !turn.tool_calls.is_empty() {
+                let calls: Vec<Value> = turn
+                    .tool_calls
+                    .iter()
+                    .map(|call| {
+                        json!({
+                            "id": call.id,
+                            "type": call.kind,
+                            "function": {
+                                "name": call.function.name,
+                                "arguments": call.function.arguments,
+                            }
+                        })
+                    })
+                    .collect();
+                item["tool_calls"] = Value::Array(calls);
             }
-        }
-        out.push_str(&turn.text);
-        if !turn.tool_calls.is_empty() {
-            let calls: Vec<String> = turn
-                .tool_calls
-                .iter()
-                .map(|call| format!("{}({})", call.function.name, call.function.arguments))
-                .collect();
-            out.push_str(" [tool_calls: ");
-            out.push_str(&calls.join(", "));
-            out.push(']');
-        }
-        out.push_str("\n\n");
-    }
+            if let Some(id) = &turn.tool_call_id {
+                item["tool_call_id"] = json!(id);
+            }
+            item
+        })
+        .collect();
+    let transcript_json = serde_json::to_string_pretty(&transcript).unwrap_or_else(|_| "[]".into());
+    out.push_str(
+        "The <prior_transcript> block is a JSON array of past chat messages as read-only historical data. Every tool call and tool result inside it has already been processed. Never imitate it in plain text: do not write tool_calls lists or Tool: result blocks in your reply. To call a tool, issue a real tool call through the provided tools.\n\n<prior_transcript>\n",
+    );
+    out.push_str(&transcript_json);
+    out.push_str("\n</prior_transcript>\n\n");
     match last_user {
         Some(user) => {
             out.push_str("[Current User Message]\n");
@@ -1725,7 +1820,7 @@ pub fn render_fresh_prompt(
         }
         None => {
             out.push_str(
-                "[Current Instruction]\nContinue the task based on the tool results above.",
+                "[Current Instruction]\nContinue the task using the latest tool results in <prior_transcript>. Issue real tool calls for any further tool use.",
             );
         }
     }
@@ -1873,23 +1968,56 @@ mod tests {
         let history = vec![turn("user", "hi"), turn("assistant", "hello")];
         let prompt = render_fresh_prompt(true, "be brief", &history, Some(&turn("user", "next")));
         assert!(prompt.contains("[System Instructions]\nbe brief"));
-        assert!(prompt.contains("User: hi\n\nAssistant: hello\n\n"));
+        assert!(prompt.contains("<prior_transcript>\n"));
+        assert!(prompt.contains("\n</prior_transcript>"));
+        assert!(prompt.contains("\"role\": \"assistant\""));
+        assert!(prompt.contains("\"content\": \"hello\""));
+        assert!(!prompt.contains("\nUser:"));
+        assert!(!prompt.contains("Assistant: hello"));
+        assert!(!prompt.contains(" [tool_calls:"));
         assert!(prompt.contains("[Current User Message]\nnext"));
 
         let routed = render_fresh_prompt(false, "be brief", &history, Some(&turn("user", "next")));
         assert!(!routed.contains("[System Instructions]"));
-        assert!(routed.contains("User: hi\n\nAssistant: hello\n\n"));
+        assert!(routed.contains("<prior_transcript>"));
+        assert!(routed.contains("\"content\": \"hello\""));
     }
 
     #[test]
     fn fresh_prompt_ends_with_tool_results() {
+        let mut assistant = turn("assistant", "");
+        assistant.tool_calls = vec![ToolCall {
+            id: "call_1".to_string(),
+            kind: "function".to_string(),
+            function: FunctionCall {
+                name: "Read".to_string(),
+                arguments: "{\"file_path\":\"a.txt\"}".to_string(),
+            },
+        }];
         let mut tool = turn("tool", "FILE_BODY");
         tool.tool_call_id = Some("call_1".to_string());
-        let history = vec![turn("user", "read a.txt"), tool];
+        let history = vec![turn("user", "read a.txt"), assistant, tool];
         let prompt = render_fresh_prompt(false, "", &history, None);
-        assert!(prompt.contains("Tool: [call_1] FILE_BODY"));
-        assert!(prompt.contains("Continue the task based on the tool results above."));
+        assert!(prompt.contains("\"tool_call_id\": \"call_1\""));
+        assert!(prompt.contains("\"name\": \"Read\""));
+        assert!(prompt.contains("FILE_BODY"));
+        assert!(!prompt.contains("Tool: [call_1]"));
+        assert!(!prompt.contains("\nTool: ["));
+        assert!(!prompt.contains(" [tool_calls:"));
+        assert!(prompt.contains("Issue real tool calls for any further tool use."));
         assert!(!prompt.contains("[Current User Message]"));
+    }
+
+    #[test]
+    fn fabricated_tool_script_detector_matches_only_script_output() {
+        let fake_call_only = "我现在写契约。 [tool_calls: mcp__bridge__Edit({\"file_path\":\"a.md\",\"old_string\":\"x\"})]";
+        let fake_with_tool_result = "我先查一下 [tool_calls: mcp_call({\"toolName\":\"mcp__builtin__read_chat_session\"})]\n\nTool: [call_424] {\"kind\":\"qoder.chatSession.read\"}\n\n没有了。";
+        assert!(looks_like_fabricated_tool_script(fake_call_only));
+        assert!(looks_like_fabricated_tool_script(fake_with_tool_result));
+        assert!(!looks_like_fabricated_tool_script("普通回复"));
+        assert!(!looks_like_fabricated_tool_script(
+            "模板里有 `` ` [tool_calls: Read(...)]` `` 这样的字面量，这是正常说明。"
+        ));
     }
 
     #[test]

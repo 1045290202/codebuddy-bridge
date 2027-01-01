@@ -93,13 +93,15 @@ CodeBuddy 2.192.0 源码实证：ACP `AcpAgent` 与 render loop 按 `acp-connect
 请求在 lane 池中的分配顺序（认领全程同步、非阻塞 `turn_lock.try_lock()`，绝不无限等待别的回合）：
 
 1. **工具结果续接**：查找持有匹配挂起回合的 lane（`tool_call_id` 集合、数量、`model`/`system_text`/`tools_fingerprint`/`client_key` 与 `history_matches` 全部匹配才原子取出），在原 ACP 连接与**同一条 `session/prompt` SSE 流**上继续读。续接后 `turn_lock` 始终连续持有，不经过池选择。
-2. **复用会话续接**：找同 lane 键、非毒化、当前 `turn_lock` 空闲且无挂起回合，且 `model` + `system_text` + 客户端 `user` 字段 + `tools_fingerprint`（工具定义按函数名排序后计算，与下发顺序无关）一致、`history_matches`（回合数、角色序列、`tool_calls`/`tool_call_id` 与 assistant/tool 回合文本必须相等，user 回合允许附件或 `<system-reminder>` 渲染差异，一方是另一方后缀或剥离 `system-reminder` 块后相等）匹配的空闲 lane，直接发最后一条 user 的 continuation prompt。
-3. **重绑空闲 lane**：同 lane 键、完全空闲的 lane 可换绑新会话：先清旧会话绑定，用 `client.fork()` 新建 ACP 连接 `session/new`（并按需 `session/set_config_option` 切模型），成功后关闭旧 ACP 连接（`DELETE /api/v1/acp` 触发 CodeBuddy 释放 AcpAgent 并退出旧 render loop）。lane 的 `mcp_token`（URL）保持不变，DYNAMIC MCP 槽位不重配连接。
+2. **复用会话续接（含纯文本追问）**：找同 lane 键、非毒化、当前 `turn_lock` 空闲且无挂起回合，且 `model` + `system_text` + 客户端 `user` 字段 + `tools_fingerprint`（工具定义按函数名排序后计算，与下发顺序无关）一致、`history_matches`（回合数、角色序列、`tool_calls`/`tool_call_id` 与 assistant/tool 回合文本必须相等，user 回合允许附件或 `<system-reminder>` 渲染差异，一方是另一方后缀或剥离 `system-reminder` 块后相等）匹配的空闲 lane。**只要请求尾部不带工具结果（普通 user 消息追问）就在该原 session、原 ACP 连接上续接**，只把最后一条 user 文本发进 CodeBuddy；尾部带工具结果但未命中第 1 步挂起回合的请求绝不走这里，避免工具结果被 continuation 文本丢弃。
+3. **复用完全空白 lane**：仅允许重绑**当前没有存活 `SessionEntry`**（`session.is_none()`）、非毒化且无挂起回合的同 lane 键空闲 lane；新建 ACP 连接 `session/new` 后挂载新会话。**只要 lane 上还挂着别的会话的存活 `SessionEntry`，就绝不抢占重绑、不关闭它的旧 ACP 连接**（即便 system prompt 完全相同），而是走第 4 步另起 lane。lane 的 `mcp_token`（URL）在同一 lane 内保持不变，DYNAMIC MCP 槽位不重配连接。
 4. **新建 lane**：以上都不可用时异步拉起新 `codebuddy --serve` lane（不持锁等待，多个并发子代理可并行冷启动）。并发超过 `max_upstreams` 也允许临时超出，绝不让活跃会话互相等待或串线。
+
+只有首轮新对话（无历史）或逃生舱（原 lane 进程超时/崩溃被毒化销毁、bridge 重启、挂起超过 TTL、历史分叉、客户端携带无法匹配的孤儿 `tool_results`）才会在 lane 上新建 session 并导入客户端历史。逃生舱的历史通过 `render_fresh_prompt` 渲染为 `<prior_transcript>` 标签内的 JSON 数组（保留 `role`/`content`/`tool_calls`/`tool_call_id` 原始结构）并附「只读历史数据、禁止正文输出 tool_calls/Tool: 文本」契约，不再拼 `User:` / `Assistant: ... [tool_calls: ...]` / `Tool: [id]` 剧本行。每次非空历史导入都会打 `WARN` 日志（含 `reason`、`history_turns`）；若 fresh 回合仍产出剧本式工具调用文本（如以 ` [tool_calls: ...)]` 结尾或带 `\nTool: [` 假返回），bridge 不把它写入可复用 session 历史并标记 lane 毒化：非流式请求直接返回 502 交由上游重试，流式请求在发完当前流后由路由层销毁整条 lane。
 
 容量与生命周期：
 
-- `max_upstreams`（默认 4）是**空闲热备 lane 的软上限**，不再强杀活跃或工具挂起的 lane；超出时在认领后、回合结束后和 30s 周期 reaper 中淘汰最久未用的空闲 lane。淘汰时持有 `turn_lock` 守卫再移出池，杜绝与并发认领的竞争。
+- `max_upstreams`（默认 16）是**空闲热备 lane 的软上限**，不强杀活跃或工具挂起的 lane；超出时在认领后、回合结束后和 30s 周期 reaper 中，仅对**连续空闲超过 60 秒**的干净 lane 按最久未用淘汰（60 秒宽限期保护刚跑完一轮、随时会被追问的主会话不被并发子代理挤掉）。淘汰时持有 `turn_lock` 守卫再移出池，杜绝与并发认领的竞争。持有存活会话的空闲 lane 在 TTL 或超额宽限期到期前不会被其它会话顶掉。托盘启动迁移会把旧配置中显式写死的 `max_upstreams = 4` 原子改写为 `16`（保留用户改过的其它自定义值），并写入 `tray.log`。
 - 空闲 lane 超过 `session_ttl_secs`（默认 1800s）由 reaper 淘汰释放进程内存。
 - 挂起回合只归所属 lane 所有。托管模式下**绝不因为别的会话新建而取消挂起回合**（不同会话走不同 lane）；挂起回合超过 `session_ttl_secs` 未收到客户端工具结果才过期清理（取消 MCP 等待并发送 `session/cancel`）。
 - 回合出错、超时、上游流提前结束或客户端断开：`TurnGuard`（持有 `Weak<Inner>` 避免 `SuspendedTurn` 引用环）清除会话绑定并把 lane 标记为 `poisoned`；路由层立即或经 reaper 将毒化 lane 移出池并销毁其 serve 进程，下次请求自动拉起干净 lane，不会复用已坏队列。

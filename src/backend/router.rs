@@ -2,10 +2,11 @@
 //!
 //! One lane is one `codebuddy --serve` process executing at most one prompt
 //! turn (running or suspended on client tools) at a time, and each fresh
-//! CodeBuddy session on that lane uses its own ACP connection. `max_upstreams`
-//! is a soft cap on retained idle warm lanes: active or tool-suspended lanes
-//! are never evicted or multiplexed to satisfy it, and excess idle lanes are
-//! retired once they finish.
+//! CodeBuddy session on that lane uses its own ACP connection. Once a lane hosts
+//! a live `SessionEntry`, it belongs to that conversation and is never rebound
+//! to another session; only lane retirement (poisoned, TTL, or over-cap idle
+//! past the grace window) closes it. `max_upstreams` is a soft cap on retained
+//! idle warm lanes: active or tool-suspended lanes are never evicted to satisfy it.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -27,6 +28,10 @@ use crate::openai::ChatRequest;
 use crate::tools::ToolBridge;
 use crate::upstream::acp::{AcpClient, AvailableModels};
 use crate::upstream::process::{ManagedServe, SystemPromptArg, spawn_serve_on};
+
+/// Minimum continuous idle time before an over-cap lane is eligible for LRU
+/// retirement. Protects warm conversations from churn when subagents finish.
+const IDLE_LANE_EVICT_GRACE: Duration = Duration::from_secs(60);
 
 type ServeSpawner = Arc<
     dyn Fn(
@@ -443,7 +448,13 @@ impl CodeBuddyRouter {
             map.insert(lane.id.clone(), lane.clone());
         }
         self.reap_lanes();
-        Ok((lane, LaneWork::Fresh { guard }))
+        Ok((
+            lane,
+            LaneWork::Fresh {
+                guard,
+                reason: "no_claimable_lane",
+            },
+        ))
     }
 
     fn reap_lanes(&self) {
@@ -473,7 +484,7 @@ fn find_claim_in_lanes(
         }
     }
 
-    // 2. Continue an idle compatible session on its own lane/connection.
+    // 2. Continue an idle compatible session (pure user turn) on its own lane/connection.
     for lane in map.values() {
         if lane.lane_key != lane_key || lane.backend.is_poisoned() {
             continue;
@@ -483,14 +494,21 @@ fn find_claim_in_lanes(
         }
     }
 
-    // 3. Rebind a free idle lane (same process-level system prompt) to a fresh session.
+    // 3. Rebind only a completely blank idle lane (no live SessionEntry). A lane
+    //    that already hosts another conversation's session is never preempted.
     for lane in map.values() {
         if lane.lane_key != lane_key || lane.backend.is_poisoned() {
             continue;
         }
-        if let Some(guard) = lane.backend.try_claim_fresh() {
+        if let Some(guard) = lane.backend.try_claim_blank_fresh() {
             lane.backend.touch();
-            return Some((lane.clone(), LaneWork::Fresh { guard }));
+            return Some((
+                lane.clone(),
+                LaneWork::Fresh {
+                    guard,
+                    reason: "rebind_blank_lane",
+                },
+            ));
         }
     }
 
@@ -501,8 +519,15 @@ fn reap_lanes_locked(
     inner: &Inner,
     map: &mut HashMap<String, Arc<Lane>>,
 ) -> Vec<(Arc<Lane>, tokio::sync::OwnedMutexGuard<()>)> {
+    reap_lanes_at(inner, map, Instant::now())
+}
+
+fn reap_lanes_at(
+    inner: &Inner,
+    map: &mut HashMap<String, Arc<Lane>>,
+    now: Instant,
+) -> Vec<(Arc<Lane>, tokio::sync::OwnedMutexGuard<()>)> {
     let mut removed: Vec<(Arc<Lane>, tokio::sync::OwnedMutexGuard<()>)> = Vec::new();
-    let now = Instant::now();
 
     let expired_or_poisoned: Vec<String> = map
         .iter()
@@ -526,6 +551,9 @@ fn reap_lanes_locked(
     while map.len() > inner.cfg.max_upstreams {
         let mut candidates: Vec<(Instant, String)> = map
             .iter()
+            .filter(|(_, lane)| {
+                now.saturating_duration_since(lane.backend.last_used()) >= IDLE_LANE_EVICT_GRACE
+            })
             .map(|(id, lane)| (lane.backend.last_used(), id.clone()))
             .collect();
         candidates.sort_by_key(|(time, _)| *time);
@@ -896,6 +924,11 @@ mod tests {
                             "jsonrpc": "2.0", "method": "session/update",
                             "params": { "sessionId": sid, "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": format!("tool-said:{result_text}") } } }
                         }).to_string()));
+                    } else if text.contains("emit-fake-script") {
+                        yield Ok(Event::default().event("message").data(json!({
+                            "jsonrpc": "2.0", "method": "session/update",
+                            "params": { "sessionId": sid, "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "我先查。 [tool_calls: mcp_call({\"toolName\":\"x\"})]" } } }
+                        }).to_string()));
                     } else {
                         let reply = format!("ok:{text}");
                         yield Ok(Event::default().event("message").data(json!({
@@ -1234,6 +1267,27 @@ mod tests {
         );
         assert!(lanes.iter().all(|m| m.cancels.lock().unwrap().is_empty()));
         drop(lanes);
+        assert_eq!(
+            pool.router.lane_count_for_test(),
+            4,
+            "freshly finished idle lanes survive over-cap reaping during the grace window"
+        );
+
+        // After the grace window, over-cap idle lanes are retired down to max_upstreams (1).
+        {
+            let mut map = pool
+                .router
+                .inner
+                .lanes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let removed = reap_lanes_at(
+                &pool.router.inner,
+                &mut map,
+                Instant::now() + IDLE_LANE_EVICT_GRACE + Duration::from_secs(1),
+            );
+            drop(removed);
+        }
         assert!(pool.router.lane_count_for_test() <= 1);
     }
 
@@ -1274,7 +1328,7 @@ mod tests {
         }
         assert!(
             ab_lanes.iter().all(|m| !m.shutdown.load(Ordering::SeqCst)),
-            "suspended lanes must stay alive while other idle lanes may be reaped"
+            "suspended lanes must stay alive while other idle lanes are kept warm"
         );
 
         // Resume both with their exact tool calls and distinct tool results concurrently.
@@ -1321,55 +1375,175 @@ mod tests {
             );
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(pool.router.lane_count_for_test() <= 2);
+        assert_eq!(
+            pool.router.lane_count_for_test(),
+            3,
+            "idle lane is retained during the grace window"
+        );
     }
 
     #[tokio::test]
-    async fn sequential_mismatched_session_on_lane_uses_fresh_acp_connection() {
+    async fn plain_text_followup_continues_original_session_across_sessions() {
         let pool = spawn_test_pool(4, Duration::from_secs(10)).await;
         let sys = "You are an agent for Qoder";
-        let first = drain_text(pool.router.chat(make_req(sys, "first question", false))).await;
-        assert!(first.contains("first question"));
-        let (conn1, sess1) = {
-            let lanes = pool.lanes.lock().unwrap();
-            assert_eq!(lanes.len(), 1);
-            let m = &lanes[0];
-            assert_eq!(m.conn_ids.lock().unwrap().len(), 1);
-            let cid = m.conn_ids.lock().unwrap()[0].clone();
-            let sid = m.conn_sessions.lock().unwrap().get(&cid).unwrap().clone();
-            (cid, sid)
-        };
 
-        let second = drain_text(pool.router.chat(make_req(
+        let a_first = drain_text(
+            pool.router
+                .chat(make_req(sys, "alpha first question", false)),
+        )
+        .await;
+        assert_eq!(a_first, "ok:alpha first question");
+
+        let b_first = drain_text(
+            pool.router
+                .chat(make_req(sys, "beta unrelated question", false)),
+        )
+        .await;
+        assert_eq!(b_first, "ok:beta unrelated question");
+
+        // Same system prompt, different conversation history: must get its own lane
+        // and must not close or rebind conversation A's lane or ACP connection.
+        {
+            let lanes = pool.lanes.lock().unwrap();
+            assert_eq!(lanes.len(), 2, "distinct conversations get distinct lanes");
+            assert!(
+                lanes
+                    .iter()
+                    .all(|m| m.session_news.load(Ordering::SeqCst) == 1)
+            );
+            assert!(
+                lanes
+                    .iter()
+                    .all(|m| m.closed_conns.lock().unwrap().is_empty())
+            );
+        }
+
+        let a_second_msgs = vec![
+            json!({ "role": "user", "content": "alpha first question" }),
+            json!({ "role": "assistant", "content": a_first }),
+            json!({ "role": "user", "content": "alpha plain followup" }),
+        ];
+        let a_second = drain_text(pool.router.chat(make_messages_req(
             sys,
-            "completely different second question",
+            a_second_msgs.clone(),
             false,
         )))
         .await;
-        assert!(second.contains("second question"));
-        let lanes = pool.lanes.lock().unwrap();
-        assert_eq!(lanes.len(), 1, "idle lane process is reused");
-        let m = &lanes[0];
-        let conns = m.conn_ids.lock().unwrap();
-        assert_eq!(
-            conns.len(),
-            2,
-            "second session on same serve must use a fresh ACP connection"
-        );
-        assert_ne!(conns[0], conns[1]);
-        assert_ne!(conns[1], "");
-        assert!(
-            m.closed_conns.lock().unwrap().contains(&conn1),
-            "old ACP connection is closed before/while switching sessions"
-        );
-        assert!(
-            m.conn_sessions
+        assert_eq!(a_second, "ok:alpha plain followup");
+
+        // Third pure text follow-up on A after B ran in between: still native continuation.
+        let a_third_msgs = {
+            let mut v = a_second_msgs;
+            v.push(json!({ "role": "assistant", "content": a_second }));
+            v.push(json!({ "role": "user", "content": "alpha third turn" }));
+            v
+        };
+        let a_third = drain_text(
+            pool.router
+                .chat(make_messages_req(sys, a_third_msgs, false)),
+        )
+        .await;
+        assert_eq!(a_third, "ok:alpha third turn");
+
+        {
+            let lanes = pool.lanes.lock().unwrap();
+            assert_eq!(lanes.len(), 2);
+            assert_eq!(
+                lanes[0].session_news.load(Ordering::SeqCst),
+                1,
+                "no session/new on lane A for plain text follow-ups"
+            );
+            assert_eq!(lanes[0].prompt_count.load(Ordering::SeqCst), 3);
+            assert_eq!(lanes[0].conn_ids.lock().unwrap().len(), 1);
+            assert!(lanes[0].closed_conns.lock().unwrap().is_empty());
+            assert_eq!(lanes[0].multi_session_on_conn.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn over_cap_reaper_waits_for_grace_and_never_touches_suspended_lanes() {
+        let pool = spawn_test_pool(1, Duration::from_secs(10)).await;
+        let sys = "You are an agent for Qoder";
+
+        // One suspended lane plus one idle lane, both within the 60s grace window.
+        let (call, _) =
+            drain_tool_call(pool.router.chat(make_req(sys, "tool-call suspend", true))).await;
+        let _ = drain_text(pool.router.chat(make_req(sys, "unrelated idle", false))).await;
+        assert_eq!(pool.router.lane_count_for_test(), 2);
+
+        {
+            let mut map = pool
+                .router
+                .inner
+                .lanes
                 .lock()
-                .unwrap()
-                .values()
-                .any(|s| s == &sess1)
+                .unwrap_or_else(|e| e.into_inner());
+            // Over-cap reaper right now must not kill the idle lane (within grace).
+            let removed_now = reap_lanes_at(&pool.router.inner, &mut map, Instant::now());
+            assert!(removed_now.is_empty());
+            drop(removed_now);
+
+            // Past grace: only the non-suspended lane may be retired; suspended lane survives.
+            let removed_later = reap_lanes_at(
+                &pool.router.inner,
+                &mut map,
+                Instant::now() + IDLE_LANE_EVICT_GRACE + Duration::from_secs(1),
+            );
+            assert_eq!(removed_later.len(), 1);
+            drop(removed_later);
+        }
+        assert_eq!(pool.router.lane_count_for_test(), 1);
+
+        // Suspended turn still resumes on its original stream.
+        let resume_msgs = vec![
+            json!({ "role": "user", "content": "tool-call suspend" }),
+            json!({ "role": "assistant", "content": "", "tool_calls": [serde_json::to_value(&call).unwrap()] }),
+            json!({ "role": "tool", "tool_call_id": call.id, "content": "RESULT_OK" }),
+        ];
+        let out = drain_text(pool.router.chat(make_messages_req(sys, resume_msgs, true))).await;
+        assert!(out.contains("RESULT_OK"), "got {out}");
+    }
+
+    #[tokio::test]
+    async fn fabricated_tool_script_on_fresh_turn_discards_poisoned_lane() {
+        let pool = spawn_test_pool(4, Duration::from_secs(10)).await;
+        let sys = "You are an agent for Qoder";
+        let history = vec![
+            json!({ "role": "user", "content": "prior" }),
+            json!({ "role": "assistant", "content": "earlier" }),
+        ];
+        let fake_prompt = |mut msgs: Vec<Value>| {
+            msgs.push(json!({ "role": "user", "content": "please emit-fake-script now" }));
+            msgs
+        };
+
+        // Non-streaming fresh turn: must surface an error and retire the poisoned lane.
+        let mut req = make_messages_req(sys, fake_prompt(history.clone()), false);
+        req.stream = false;
+        let mut stream = pool.router.chat(req);
+        let mut saw_err = false;
+        while let Some(item) = stream.next().await {
+            if item.is_err() {
+                saw_err = true;
+                break;
+            }
+        }
+        drop(stream);
+        assert!(saw_err, "non-stream fake script must fail the turn");
+        assert_eq!(pool.router.lane_count_for_test(), 0);
+
+        // Streaming fresh turn: closes its stream, marks lane poisoned, router reaps it.
+        let stream_req = make_messages_req(sys, fake_prompt(history), false);
+        let text = drain_text(pool.router.chat(stream_req)).await;
+        assert!(
+            text.contains(" [tool_calls:"),
+            "stream already forwarded deltas"
         );
-        assert_eq!(m.multi_session_on_conn.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            pool.router.lane_count_for_test(),
+            0,
+            "lane emitting fake script on fresh turn must be retired"
+        );
     }
 
     #[tokio::test]

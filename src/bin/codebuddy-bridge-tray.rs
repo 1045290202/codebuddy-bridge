@@ -237,18 +237,26 @@ mod imp {
         let Ok(mut doc) = text.parse::<toml_edit::DocumentMut>() else {
             return;
         };
-        let mut removed = Vec::new();
+        let mut changes = Vec::new();
         if let Some(codebuddy) = doc
             .get_mut("codebuddy")
             .and_then(|item| item.as_table_mut())
         {
             for key in ["default_model", "models", "live_models"] {
                 if codebuddy.remove(key).is_some() {
-                    removed.push(key);
+                    changes.push(key.to_string());
                 }
             }
+            if codebuddy
+                .get("max_upstreams")
+                .and_then(|item| item.as_integer())
+                == Some(4)
+            {
+                codebuddy["max_upstreams"] = toml_edit::value(16);
+                changes.push("max_upstreams: 4 -> 16".to_string());
+            }
         }
-        if removed.is_empty() {
+        if changes.is_empty() {
             return;
         }
         // Write through a temp file so a crash or an interrupted write can
@@ -264,9 +272,9 @@ mod imp {
                 data_dir,
                 "tray.log",
                 &format!(
-                    "migrated config {}: removed {}",
+                    "migrated config {}: {}",
                     config_path.display(),
-                    removed.join(", ")
+                    changes.join(", ")
                 ),
             ),
             Err(err) => append_log(
@@ -1541,6 +1549,56 @@ mod imp {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::migrate_legacy_config;
+        use std::fs;
+
+        #[test]
+        fn migrate_updates_max_upstreams_and_removes_legacy_fields() {
+            let dir = tempfile::tempdir().unwrap();
+            let data_dir = dir.path().join("data");
+            let config_path = dir.path().join("config.toml");
+            let input = "[codebuddy]\n# 保留的空闲热备 lane 上限\nmax_upstreams = 4\ndefault_model = \"x\"\n";
+            fs::write(&config_path, input).unwrap();
+
+            migrate_legacy_config(&config_path, &data_dir);
+
+            let output = fs::read_to_string(&config_path).unwrap();
+            let parsed: toml::Value = toml::from_str(&output).unwrap();
+            assert_eq!(parsed["codebuddy"]["max_upstreams"].as_integer(), Some(16));
+            assert!(parsed["codebuddy"].get("default_model").is_none());
+            assert!(output.contains("# 保留的空闲热备 lane 上限"));
+        }
+
+        #[test]
+        fn migrate_leaves_custom_max_upstreams_untouched() {
+            let dir = tempfile::tempdir().unwrap();
+            let data_dir = dir.path().join("data");
+            let config_path = dir.path().join("config.toml");
+            let input = "[codebuddy]\nmax_upstreams = 8\n";
+            fs::write(&config_path, input).unwrap();
+
+            migrate_legacy_config(&config_path, &data_dir);
+
+            assert_eq!(fs::read_to_string(&config_path).unwrap(), input);
+        }
+
+        #[test]
+        fn migrate_writes_back_when_only_max_upstreams_changes() {
+            let dir = tempfile::tempdir().unwrap();
+            let data_dir = dir.path().join("data");
+            let config_path = dir.path().join("config.toml");
+            fs::write(&config_path, "[codebuddy]\nmax_upstreams = 4\n").unwrap();
+
+            migrate_legacy_config(&config_path, &data_dir);
+
+            let output = fs::read_to_string(&config_path).unwrap();
+            let parsed: toml::Value = toml::from_str(&output).unwrap();
+            assert_eq!(parsed["codebuddy"]["max_upstreams"].as_integer(), Some(16));
         }
     }
 }
